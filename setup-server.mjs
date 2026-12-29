@@ -289,6 +289,13 @@ async function main() {
   });
   console.log("  @everyone guild permissions zeroed");
 
+  // Stop "joined the party / Wave to say hi!" system messages in #general.
+  await api(`/guilds/${guild.id}`, {
+    method: "PATCH",
+    body: { system_channel_flags: 1 | 8 },
+  });
+  console.log("  join notifications suppressed");
+
   // --- Categories + channels -------------------------------------------
   const existingChannels = await api(`/guilds/${guild.id}/channels`);
   const categoryByName = new Map();
