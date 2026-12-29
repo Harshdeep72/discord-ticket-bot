@@ -21,6 +21,7 @@ import {
   Partials,
   ChannelType,
   PermissionFlagsBits,
+  OverwriteType,
   ApplicationCommandOptionType,
   EmbedBuilder,
   ActionRowBuilder,
@@ -365,7 +366,7 @@ async function loadTicketMeta(guild) {
       for (const message of batch.values()) {
         try {
           const meta = JSON.parse(message.content);
-          if (meta?.channel && meta?.owner) {
+          if (meta?.channel && meta?.owner && !ticketMetaCache.has(meta.channel)) {
             meta.metaMessageId = message.id;
             ticketMetaCache.set(meta.channel, meta);
           }
@@ -433,14 +434,16 @@ function ticketOverwrites(guild, ownerId) {
   const adminRole = guild.roles.cache.find((r) => r.name === ADMIN_ROLE);
   const me = guild.members.me;
   const ows = [
-    { id: guild.id, deny: [ViewChannel] },
+    { id: guild.id, type: OverwriteType.Role, deny: [ViewChannel] },
     {
       id: ownerId,
+      type: OverwriteType.Member,
       allow: [ViewChannel, SendMessages, ReadMessageHistory],
       deny: [AttachFiles, EmbedLinks, AddReactions, CreatePublicThreads, SendVoiceMessages],
     },
     {
       id: me.id,
+      type: OverwriteType.Member,
       allow: [
         ViewChannel, SendMessages, ReadMessageHistory, ManageChannels,
         EmbedLinks, AttachFiles, AddReactions, ManageMessages,
@@ -450,6 +453,7 @@ function ticketOverwrites(guild, ownerId) {
   if (adminRole) {
     ows.push({
       id: adminRole.id,
+      type: OverwriteType.Role,
       allow: [
         ViewChannel, SendMessages, ReadMessageHistory, AttachFiles,
         EmbedLinks, AddReactions, ManageMessages, CreatePublicThreads,
