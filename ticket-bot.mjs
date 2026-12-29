@@ -57,6 +57,7 @@ const {
 const SUPPORT_CATEGORY = "🎫 Support";
 const PANEL_CHANNEL = "create-ticket";
 const LOG_CHANNEL = "ticket-logs";
+const WELCOME_CHANNEL = "welcome";
 const MEMBER_ROLE = "Member";
 const STAFF_ROLE_NAMES = ["Support Team", "Moderator"];
 const ADMIN_ROLE = "Admin";
@@ -80,6 +81,15 @@ function resolveGuild() {
 
 function findLogChannel(guild) {
   return guild.channels.cache.find((c) => c.type === ChannelType.GuildText && c.name === LOG_CHANNEL) ?? null;
+}
+
+async function findWelcomeChannel(guild) {
+  const byName = (channels) =>
+    channels.find((c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === WELCOME_CHANNEL) ?? null;
+  const cached = byName(guild.channels.cache.values());
+  if (cached) return cached;
+  const fetched = await guild.channels.fetch().catch(() => null);
+  return fetched ? byName(fetched.values()) : null;
 }
 
 function isAdmin(member) {
@@ -410,6 +420,38 @@ async function findMemberRole(guild) {
     guild.roles.cache.find((r) => r.name === MEMBER_ROLE) ??
     (await guild.roles.fetch().then((rs) => rs.find((r) => r.name === MEMBER_ROLE)).catch(() => null))
   );
+}
+
+async function sendWelcome(member) {
+  const guild = member.guild;
+  const channel = await findWelcomeChannel(guild);
+  if (!channel) {
+    console.warn(`Welcome channel #${WELCOME_CHANNEL} not found.`);
+    return false;
+  }
+  const byName = (name) =>
+    guild.channels.cache.find((c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === name) ?? null;
+  const rules = byName("rules");
+  const general = byName("general");
+  const offTopic = byName("off-topic");
+  const ticketPanel = byName(PANEL_CHANNEL);
+  const lines = [
+    `Hey ${member}, welcome to **Sidehustle Hub**!`,
+    "",
+    rules ? `Read <#${rules.id}> to see how things work here.` : "Read the #rules channel to see how things work here.",
+    `Chat with the community in ${general ? `<#${general.id}>` : "#general"} or ${offTopic ? `<#${offTopic.id}>` : "#off-topic"} — and open a private ticket${ticketPanel ? ` from <#${ticketPanel.id}>` : " from #create-ticket"} whenever you need help.`,
+  ];
+  const embed = new EmbedBuilder()
+    .setTitle("Welcome to Sidehustle Hub!")
+    .setDescription(lines.join("\n"))
+    .setColor(0x3498db)
+    .setTimestamp();
+  await channel.send({
+    content: `${member}`,
+    embeds: [embed],
+    allowedMentions: { parse: [], users: [member.id] },
+  });
+  return true;
 }
 
 async function assignMemberRoleToHumans(guild) {
@@ -823,12 +865,18 @@ client.on(Events.GuildMemberAdd, async (member) => {
     const role = await findMemberRole(member.guild);
     if (!role) {
       console.warn(`GuildMemberAdd: Member role "${MEMBER_ROLE}" not found.`);
-      return;
+    } else {
+      await member.roles.add(role, "Auto-assign Member role");
+      console.log(`Assigned Member role to ${member.user.tag}`);
     }
-    await member.roles.add(role, "Auto-assign Member role");
-    console.log(`Assigned Member role to ${member.user.tag}`);
   } catch (err) {
     console.warn(`Failed to assign Member role to ${member.user.tag}: ${err.message}`);
+  }
+  try {
+    const sent = await sendWelcome(member);
+    if (sent) console.log(`Welcome sent for ${member.user.tag} in #${WELCOME_CHANNEL}`);
+  } catch (err) {
+    console.warn(`Failed to send welcome for ${member.user.tag}: ${err.message}`);
   }
 });
 
@@ -848,6 +896,8 @@ client.once(Events.ClientReady, async (c) => {
     .then(() => console.log("Slash command /stats registered."))
     .catch((e) => console.warn("command register failed:", e.message));
   await ensurePanel(guild).catch((e) => console.warn("panel error:", e.message));
+  const welcomeChannel = await findWelcomeChannel(guild).catch(() => null);
+  console.log(welcomeChannel ? `Welcome channel: #${welcomeChannel.name} (${welcomeChannel.id})` : `Welcome channel #${WELCOME_CHANNEL} not found.`);
   console.log(`Reddit cookie sessions: ${process.env.REDDIT_SESSIONS ? "configured" : "not set"}`);
   lookupReddit("reddit")
     .then((r) => console.log(`Reddit lookup self-test: ${r.status}${r.username ? " " + r.username : r.reason ? " (" + r.reason + ")" : ""}`))
