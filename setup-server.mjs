@@ -139,6 +139,10 @@ const STRUCTURE = [
     ],
   },
   {
+    category: "🎫 Tickets",
+    channels: [],
+  },
+  {
     category: "💬 Community",
     channels: [
       { name: "general", publicChat: true },

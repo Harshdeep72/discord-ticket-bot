@@ -56,7 +56,7 @@ const {
   Administrator,
 } = PermissionFlagsBits;
 
-const SUPPORT_CATEGORY = "🎫 Support";
+const TICKETS_CATEGORY = "🎫 Tickets";
 const PANEL_CHANNEL = "create-ticket";
 const LOG_CHANNEL = "ticket-logs";
 const TICKET_DATA_CHANNEL = "ticket-data";
@@ -537,14 +537,30 @@ function ticketOverwrites(guild, ownerId) {
   return ows;
 }
 
+async function ensureTicketsCategory(guild) {
+  const existing = guild.channels.cache.find(
+    (c) => c.type === ChannelType.GuildCategory && c.name === TICKETS_CATEGORY
+  );
+  if (existing) return existing;
+  const created = await guild.channels.create({
+    name: TICKETS_CATEGORY,
+    type: ChannelType.GuildCategory,
+    reason: "Separate category for private ticket channels",
+  });
+  console.log(`Created category: ${TICKETS_CATEGORY}`);
+  return created;
+}
+
 async function syncTicketPrivacy(guild) {
+  const ticketsCategory = await ensureTicketsCategory(guild).catch(() => null);
   for (const ch of guild.channels.cache.values()) {
     if (!isTicketChannel(ch)) continue;
     const meta = ticketMetaCache.get(ch.id) ?? metaFromTopic(ch.topic);
     const ownerId = meta?.owner ?? ticketOwnerFromOverwrites(ch);
     if (!ownerId) continue;
+    const parent = ticketsCategory && ch.parentId !== ticketsCategory.id ? ticketsCategory.id : ch.parentId;
     await ch
-      .edit({ permissionOverwrites: ticketOverwrites(guild, ownerId), topic: TICKET_TOPIC_TEXT })
+      .edit({ permissionOverwrites: ticketOverwrites(guild, ownerId), topic: TICKET_TOPIC_TEXT, ...(parent ? { parent } : {}) })
       .catch((e) => console.warn(`privacy sync failed for #${ch.name}: ${e.message}`));
   }
 }
@@ -945,9 +961,7 @@ async function createTicketFromModal(interaction, redditRaw) {
     });
   }
 
-  const category =
-    guild.channels.cache.find((c) => c.type === ChannelType.GuildCategory && c.name === SUPPORT_CATEGORY) ??
-    (interaction.channel?.parentId ? guild.channels.cache.get(interaction.channel.parentId) : null);
+  const category = await ensureTicketsCategory(guild);
 
   const ticketNumber = ++highestTicketNumber;
   const numStr = String(ticketNumber).padStart(4, "0");
