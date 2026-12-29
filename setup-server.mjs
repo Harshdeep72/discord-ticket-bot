@@ -134,6 +134,7 @@ const STRUCTURE = [
   },
   {
     category: "📋 Tasks",
+    adminWriteCategory: true,
     channels: [
       { name: "task", adminWrite: true },
     ],
@@ -253,12 +254,22 @@ function guildOverwrites(roleByName, everyoneId) {
   };
 
   const category = (spec) => {
-    if (!spec.staffOnly) return undefined;
-    return [
-      ow(everyoneId, 0n, B.view),
-      ow(roleId("Support Team"), B.view, 0n),
-      ow(roleId("Moderator"), B.view, 0n),
-    ];
+    if (spec.staffOnly) {
+      return [
+        ow(everyoneId, 0n, B.view),
+        ow(roleId("Support Team"), B.view, 0n),
+        ow(roleId("Moderator"), B.view, 0n),
+      ];
+    }
+    if (spec.adminWriteCategory) {
+      const readOnly = bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone);
+      return [
+        ow(everyoneId, bits(B.view, B.read), readOnly),
+        ow(roleId("Member"), bits(B.view, B.read), readOnly),
+        ow(roleId("Admin"), bits(B.view, B.read, B.send, B.attach, B.embed, B.addReact), 0n),
+      ];
+    }
+    return undefined;
   };
 
   return { make, category };
