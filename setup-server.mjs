@@ -116,7 +116,7 @@ const ROLES = [
   },
   { name: "Support Team", color: 0x3498db, permissions: mask(STAFF_GUILD_PERMS), hoist: true, mentionable: true },
   { name: "Member", color: 0x000000, permissions: "0", hoist: false, mentionable: false },
-  { name: "Verified", color: 0x000000, permissions: "0", hoist: false, mentionable: true },
+  { name: "Verified", color: 0x2ecc71, permissions: "0", hoist: false, mentionable: true },
   { name: "1k karma", color: 0xcd7f32, permissions: "0", hoist: false, mentionable: false },
   { name: "5k karma", color: 0xc0c0c0, permissions: "0", hoist: false, mentionable: false },
   { name: "10k karma", color: 0xffd700, permissions: "0", hoist: false, mentionable: false },
