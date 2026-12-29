@@ -88,7 +88,6 @@ const client = new Client({
 });
 
 let highestTicketNumber = 0;
-let autoClaimCursor = 0;
 
 function resolveGuild() {
   if (GUILD_ID) return client.guilds.cache.get(GUILD_ID) ?? null;
@@ -404,6 +403,8 @@ function findOpenTicketForUser(guild, userId) {
   return null;
 }
 
+const AUTO_CLAIM_ADMIN_ID = "1143600681673048145"; // Rishab / mokaky_1089
+
 async function pickAutoClaimAdmin(guild) {
   let members;
   try {
@@ -411,29 +412,12 @@ async function pickAutoClaimAdmin(guild) {
   } catch {
     members = guild.members.cache;
   }
-  const admins = [...members.values()]
-    .filter((m) => !m.user.bot && isAdmin(m))
-    .sort((a, b) => a.id.localeCompare(b.id));
-  if (!admins.length) return null;
-  const load = new Map(admins.map((m) => [m.id, 0]));
-  for (const meta of ticketMetaCache.values()) {
-    if (meta.claimed && load.has(meta.claimed)) {
-      load.set(meta.claimed, load.get(meta.claimed) + 1);
-    }
-  }
-  const start = autoClaimCursor % admins.length;
-  autoClaimCursor++;
-  let best = null;
-  let bestScore = Infinity;
-  for (let i = 0; i < admins.length; i++) {
-    const member = admins[(start + i) % admins.length];
-    const score = load.get(member.id) * admins.length + i;
-    if (score < bestScore) {
-      bestScore = score;
-      best = member;
-    }
-  }
-  return best;
+  const byId = members.get(AUTO_CLAIM_ADMIN_ID);
+  if (byId && !byId.user.bot && isAdmin(byId)) return byId;
+  const byName = [...members.values()].find(
+    (m) => !m.user.bot && m.user.username.toLowerCase() === "mokaky_1089" && isAdmin(m)
+  );
+  return byName ?? null;
 }
 
 async function disableClaimButton(channel, channelId) {
@@ -462,6 +446,11 @@ async function disableClaimButton(channel, channelId) {
 }
 
 async function autoClaimOpenTickets(guild) {
+  const admin = await pickAutoClaimAdmin(guild);
+  if (!admin) {
+    console.warn("Auto-claim target mokaky_1089 not found; open tickets left unclaimed.");
+    return;
+  }
   const channels = [...guild.channels.cache.values()]
     .filter(isTicketChannel)
     .sort((a, b) =>
@@ -469,21 +458,23 @@ async function autoClaimOpenTickets(guild) {
         String(ticketMetaCache.get(b.id)?.num || "")
       )
     );
-  let claimedCount = 0;
+  let changed = 0;
   for (const channel of channels) {
     const meta = await ensureTicketMeta(guild, channel);
-    if (!meta || meta.claimed) continue;
-    const admin = await pickAutoClaimAdmin(guild);
-    if (!admin) continue;
+    if (!meta || meta.claimed === admin.id) continue;
+    const previous = meta.claimed;
     meta.claimed = admin.id;
     meta.claimedat = String(Math.floor(Date.now() / 1000));
     await saveTicketMeta(guild, channel.id, meta);
     await channel.send(`${admin} claimed this ticket.`).catch(() => {});
     await disableClaimButton(channel, channel.id);
-    console.log(`Auto-claimed #${meta.num || ticketNumFromName(channel.name)} by ${admin.user.tag}`);
-    claimedCount++;
+    console.log(
+      `Auto-claimed #${meta.num || ticketNumFromName(channel.name)} by ${admin.user.tag}` +
+        (previous ? ` (reassigned from ${previous})` : "")
+    );
+    changed++;
   }
-  if (claimedCount) console.log(`Auto-claimed ${claimedCount} open ticket(s).`);
+  if (changed) console.log(`Auto-claimed ${changed} open ticket(s) to ${admin.user.tag}.`);
 }
 
 function unixTs(ms) {
