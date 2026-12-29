@@ -979,6 +979,63 @@ async function handleUserInfo(interaction) {
   return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
 }
 
+// --- /purge -----------------------------------------------------------------
+
+async function handlePurge(interaction) {
+  if (!isAdmin(interaction.member)) {
+    return interaction.reply({ content: "Admin only.", flags: MessageFlags.Ephemeral });
+  }
+  const amount = interaction.options.getInteger("amount", true);
+  const target = interaction.options.getChannel("channel") ?? interaction.channel;
+  if (!target || typeof target.bulkDelete !== "function") {
+    return interaction.reply({ content: "Pick a standard text channel.", flags: MessageFlags.Ephemeral });
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const cutoff = Date.now() - 14 * 86400000;
+  let remaining = amount;
+  let deletedTotal = 0;
+  let skippedOld = 0;
+  let errorText = null;
+  while (remaining > 0) {
+    const fetched = await target.messages
+      .fetch({ limit: Math.min(remaining, 100) })
+      .catch((err) => {
+        errorText = err.message;
+        return null;
+      });
+    if (!fetched || fetched.size === 0) break;
+    const young = fetched.filter((m) => m.createdTimestamp > cutoff);
+    skippedOld += fetched.size - young.size;
+    if (young.size === 0) break;
+    const deleted = await target.bulkDelete(young, true).catch((err) => {
+      errorText = err.message;
+      return null;
+    });
+    if (!deleted || deleted.size === 0) break;
+    deletedTotal += deleted.size;
+    remaining -= deleted.size;
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle("Messages Purged")
+    .setColor(0xe74c3c)
+    .addFields(
+      { name: "Admin", value: `${interaction.user} (${interaction.user.tag})`, inline: true },
+      { name: "Channel", value: `<#${target.id}>`, inline: true },
+      { name: "Requested", value: String(amount), inline: true },
+      { name: "Deleted", value: String(deletedTotal), inline: true }
+    )
+    .setTimestamp();
+  if (skippedOld) embed.addFields({ name: "Skipped", value: `${skippedOld} older than 14 days`, inline: true });
+  await sendModLog(interaction.guild, embed);
+
+  const parts = [`Deleted **${deletedTotal}** message${deletedTotal === 1 ? "" : "s"} from <#${target.id}>.`];
+  if (skippedOld) parts.push(`Skipped ${skippedOld} message${skippedOld === 1 ? "" : "s"} older than 14 days (Discord bulk-delete limit).`);
+  if (errorText) parts.push(`Stopped early: ${errorText}`);
+  return interaction.editReply({ content: parts.join("\n") });
+}
+
 // --- Events -----------------------------------------------------------------
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -988,6 +1045,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
     if (interaction.isChatInputCommand() && interaction.commandName === "userinfo") {
       return await handleUserInfo(interaction);
+    }
+    if (interaction.isChatInputCommand() && interaction.commandName === "purge") {
+      return await handlePurge(interaction);
     }
     if (interaction.isModalSubmit() && interaction.customId === "ticket_modal") {
       const redditLink = interaction.fields.getTextInputValue("reddit_link");
@@ -1180,8 +1240,29 @@ client.once(Events.ClientReady, async (c) => {
           },
         ],
       },
+      {
+        name: "purge",
+        description: "Delete messages from a channel (Admin only)",
+        options: [
+          {
+            type: ApplicationCommandOptionType.Integer,
+            name: "amount",
+            description: "How many messages to delete (1-1000)",
+            required: true,
+            min_value: 1,
+            max_value: 1000,
+          },
+          {
+            type: ApplicationCommandOptionType.Channel,
+            name: "channel",
+            description: "Channel to delete from (defaults to current channel)",
+            required: false,
+            channel_types: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
+          },
+        ],
+      },
     ])
-    .then(() => console.log("Slash commands /stats and /userinfo registered."))
+    .then(() => console.log("Slash commands /stats, /userinfo, /purge registered."))
     .catch((e) => console.warn("command register failed:", e.message));
   await ensurePanel(guild).catch((e) => console.warn("panel error:", e.message));
   await ensureRules(guild).catch((e) => console.warn("rules error:", e.message));
