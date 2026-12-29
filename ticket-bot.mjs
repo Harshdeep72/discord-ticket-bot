@@ -75,6 +75,7 @@ const KARMA_ROLES = [
   { name: "10k karma", min: 10000 },
 ];
 const MEMBER_ROLE = "Member";
+const VERIFIED_ROLE = "Verified";
 const STAFF_ROLE_NAMES = ["Support Team", "Moderator"];
 const ADMIN_ROLE = "Admin";
 
@@ -821,6 +822,33 @@ async function findMemberRole(guild) {
   );
 }
 
+async function findVerifiedRole(guild) {
+  return (
+    guild.roles.cache.find((r) => r.name === VERIFIED_ROLE) ??
+    (await guild.roles.fetch().then((rs) => rs.find((r) => r.name === VERIFIED_ROLE)).catch(() => null))
+  );
+}
+
+async function syncVerifiedRoles(guild) {
+  const memberRole = await findMemberRole(guild);
+  const verifiedRole = await findVerifiedRole(guild);
+  if (!memberRole || !verifiedRole) {
+    if (!verifiedRole) console.warn(`Role "${VERIFIED_ROLE}" not found — run setup-server.mjs.`);
+    return;
+  }
+  const members = await guild.members.fetch().catch(() => guild.members.cache);
+  const missing = [...members.values()].filter(
+    (m) => !m.user.bot && m.roles.cache.has(memberRole.id) && !m.roles.cache.has(verifiedRole.id)
+  );
+  for (const member of missing) {
+    await member.roles.add(verifiedRole, "Verified role sync").catch((e) => {
+      console.warn(`Verified role sync failed for ${member.user.tag}: ${e.message}`);
+    });
+    await sleep(250);
+  }
+  if (missing.length) console.log(`Verified role synced for ${missing.length} member(s).`);
+}
+
 async function sendWelcome(member) {
   const guild = member.guild;
   const channel = await findWelcomeChannel(guild);
@@ -862,11 +890,15 @@ async function handleRulesAccept(interaction) {
   if (!role) {
     return interaction.reply({ content: "Member role is not configured. Ping an admin.", flags: MessageFlags.Ephemeral });
   }
-  if (member.roles.cache.has(role.id)) {
+  const verifiedRole = await findVerifiedRole(guild);
+  const rolesToAdd = [];
+  if (!member.roles.cache.has(role.id)) rolesToAdd.push(role.id);
+  if (verifiedRole && !member.roles.cache.has(verifiedRole.id)) rolesToAdd.push(verifiedRole.id);
+  if (!rolesToAdd.length) {
     return interaction.reply({ content: "You already agreed to the rules — you're all set.", flags: MessageFlags.Ephemeral });
   }
   try {
-    await member.roles.add(role, "Accepted server rules");
+    await member.roles.add(rolesToAdd, "Accepted server rules");
   } catch (err) {
     console.warn(`Rules accept role add failed for ${interaction.user.tag}: ${err.message}`);
     return interaction.reply({ content: "Could not assign the Member role. Ping an admin.", flags: MessageFlags.Ephemeral });
@@ -1762,6 +1794,7 @@ client.once(Events.ClientReady, async (c) => {
     .catch((e) => console.warn("command register failed:", e.message));
   await ensurePanel(guild).catch((e) => console.warn("panel error:", e.message));
   await ensureRules(guild).catch((e) => console.warn("rules error:", e.message));
+  await syncVerifiedRoles(guild).catch((e) => console.warn("verified role sync failed:", e.message));
   await loadAnnouncedMilestones(guild).catch((e) => console.warn("milestone load error:", e.message));
   await updateMemberCount(guild).catch((e) => console.warn("member count update failed:", e.message));
   const statChannel = await findStatChannel(guild).catch(() => null);
