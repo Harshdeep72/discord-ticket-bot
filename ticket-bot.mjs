@@ -829,6 +829,18 @@ async function findVerifiedRole(guild) {
   );
 }
 
+async function grantVerifiedRoles(guild, member, reason = "Verified via support ticket") {
+  const memberRole = await findMemberRole(guild);
+  const verifiedRole = await findVerifiedRole(guild);
+  const rolesToAdd = [];
+  if (memberRole && !member.roles.cache.has(memberRole.id)) rolesToAdd.push(memberRole.id);
+  if (verifiedRole && !member.roles.cache.has(verifiedRole.id)) rolesToAdd.push(verifiedRole.id);
+  if (!rolesToAdd.length) return;
+  await member.roles.add(rolesToAdd, reason).catch((e) => {
+    console.warn(`Verified role grant failed for ${member.user.tag}: ${e.message}`);
+  });
+}
+
 async function syncVerifiedRoles(guild) {
   const memberRole = await findMemberRole(guild);
   const verifiedRole = await findVerifiedRole(guild);
@@ -1122,6 +1134,8 @@ async function createTicketFromModal(interaction, redditRaw) {
   if (existing) {
     return interaction.editReply({ content: `You already have an open ticket: <#${existing.id}>` });
   }
+
+  await grantVerifiedRoles(guild, member, "Opened support ticket");
 
   const lookup = await lookupReddit(parsed.username);
   if (lookup.status === "ok") {
