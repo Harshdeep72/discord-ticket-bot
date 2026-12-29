@@ -194,16 +194,13 @@ function guildOverwrites(roleByName, everyoneId) {
       ];
     }
     if (spec.ticketPanel) {
+      const panelReadOnly = bits(
+        B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone,
+        B.createInvite, B.createPublicThreads, B.createPrivateThreads, B.sendVoiceMessages
+      );
       return [
-        ow(everyoneId, 0n, B.view),
-        ow(
-          roleId("Member"),
-          bits(B.view, B.read),
-          bits(
-            B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone,
-            B.createInvite, B.createPublicThreads, B.createPrivateThreads, B.sendVoiceMessages
-          )
-        ),
+        ow(everyoneId, bits(B.view, B.read), panelReadOnly),
+        ow(roleId("Member"), bits(B.view, B.read), panelReadOnly),
         ow(roleId("Support Team"), bits(B.send, B.addReact, B.embed, B.attach, B.read), 0n),
         ow(roleId("Moderator"), bits(B.send, B.addReact, B.embed, B.attach, B.read), 0n),
       ];
