@@ -927,6 +927,39 @@ async function handleUnverified(interaction) {
   return interaction.editReply({ embeds: [embed] });
 }
 
+async function handleVerified(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({ content: "Staff only.", flags: MessageFlags.Ephemeral });
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const guild = interaction.guild;
+  const memberRole = await findMemberRole(guild);
+  if (!memberRole) {
+    return interaction.editReply({ content: "Member role is not configured." });
+  }
+  const members = await guild.members.fetch().catch(() => guild.members.cache);
+  const list = [...members.values()]
+    .filter((m) => !m.user.bot && m.roles.cache.has(memberRole.id))
+    .sort((a, b) => (a.joinedTimestamp ?? 0) - (b.joinedTimestamp ?? 0));
+  if (!list.length) {
+    return interaction.editReply({ content: "No members have the **Member** role yet." });
+  }
+  const mentions = list.map((m) => `<@${m.id}>`);
+  const shown = mentions.slice(0, 60).join(" ");
+  const rawMentions = cut(mentions.slice(0, 150).join(" "), 1800);
+  const embed = new EmbedBuilder()
+    .setTitle("Verified Members (Member role)")
+    .setColor(0x2ecc71)
+    .setDescription(
+      `**${list.length}** member${list.length === 1 ? "" : "s"} have clicked **Agree to Rules** (Member role):\n\n${shown}` +
+        (list.length > 60 ? `\n…and ${list.length - 60} more.` : "") +
+        `\n\n**Copy-paste mentions**\n\`\`\`\n${rawMentions}\n\`\`\``
+    )
+    .setFooter({ text: "Role name is Member — use /unverified for the opposite list" })
+    .setTimestamp();
+  return interaction.editReply({ embeds: [embed] });
+}
+
 async function handleNudge(interaction) {
   if (!isAdmin(interaction.member)) {
     return interaction.reply({ content: "Admin only.", flags: MessageFlags.Ephemeral });
@@ -1480,6 +1513,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isChatInputCommand() && interaction.commandName === "unverified") {
       return await handleUnverified(interaction);
     }
+    if (interaction.isChatInputCommand() && interaction.commandName === "verified") {
+      return await handleVerified(interaction);
+    }
     if (interaction.isChatInputCommand() && interaction.commandName === "nudge") {
       return await handleNudge(interaction);
     }
@@ -1691,6 +1727,10 @@ client.once(Events.ClientReady, async (c) => {
       {
         name: "unverified",
         description: "List members who haven't accepted the rules (staff only)",
+      },
+      {
+        name: "verified",
+        description: "List members who accepted the rules / have the Member role (staff only)",
       },
       {
         name: "nudge",
