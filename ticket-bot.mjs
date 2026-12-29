@@ -912,13 +912,15 @@ async function handleUnverified(interaction) {
     return interaction.editReply({ content: "Everyone has agreed to the rules — no unverified members." });
   }
   const mentions = list.map((m) => `<@${m.id}>`);
-  const shown = cut(mentions.slice(0, 80).join(" "), 3500);
+  const shown = mentions.slice(0, 60).join(" ");
+  const rawMentions = cut(mentions.slice(0, 150).join(" "), 1800);
   const embed = new EmbedBuilder()
     .setTitle("Unverified Members")
     .setColor(0xf1c40f)
     .setDescription(
       `**${list.length}** member${list.length === 1 ? "" : "s"} haven't clicked **Agree to Rules** yet:\n\n${shown}` +
-        (list.length > 80 ? `\n\n…and ${list.length - 80} more.` : "")
+        (list.length > 60 ? `\n…and ${list.length - 60} more.` : "") +
+        `\n\n**Copy-paste mentions**\n\`\`\`\n${rawMentions}\n\`\`\``
     )
     .setFooter({ text: `Use /nudge to DM all of them${rules ? ` • #rules: ${rules.id}` : ""}` })
     .setTimestamp();
