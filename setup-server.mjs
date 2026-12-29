@@ -220,11 +220,15 @@ function guildOverwrites(roleByName, everyoneId) {
     }
     if (spec.adminWrite) {
       const readOnly = bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone);
-      return [
+      const chatAllow = bits(B.view, B.read, B.send, B.attach, B.embed, B.addReact);
+      const ows = [
         ow(everyoneId, bits(B.view, B.read), readOnly),
-        ow(roleId("Member"), bits(B.view, B.read), readOnly),
-        ow(roleId("Admin"), bits(B.view, B.read, B.send, B.attach, B.embed, B.addReact), 0n),
+        ow(roleId("Member"), chatAllow, 0n),
+        ow(roleId("Admin"), chatAllow, 0n),
       ];
+      const verified = roleByName["Verified"];
+      if (verified) ows.push(ow(verified.id, chatAllow, 0n));
+      return ows;
     }
     if (spec.ticketPanel) {
       const panelReadOnly = bits(
@@ -263,11 +267,15 @@ function guildOverwrites(roleByName, everyoneId) {
     }
     if (spec.adminWriteCategory) {
       const readOnly = bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone);
-      return [
+      const chatAllow = bits(B.view, B.read, B.send, B.attach, B.embed, B.addReact);
+      const ows = [
         ow(everyoneId, bits(B.view, B.read), readOnly),
-        ow(roleId("Member"), bits(B.view, B.read), readOnly),
-        ow(roleId("Admin"), bits(B.view, B.read, B.send, B.attach, B.embed, B.addReact), 0n),
+        ow(roleId("Member"), chatAllow, 0n),
+        ow(roleId("Admin"), chatAllow, 0n),
       ];
+      const verified = roleByName["Verified"];
+      if (verified) ows.push(ow(verified.id, chatAllow, 0n));
+      return ows;
     }
     return undefined;
   };
