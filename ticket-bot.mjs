@@ -58,6 +58,8 @@ const {
 const SUPPORT_CATEGORY = "🎫 Support";
 const PANEL_CHANNEL = "create-ticket";
 const LOG_CHANNEL = "ticket-logs";
+const TICKET_DATA_CHANNEL = "ticket-data";
+const TICKET_TOPIC_TEXT = "Private support ticket — only you and the admin team can see this channel.";
 const WELCOME_CHANNEL = "welcome";
 const MOD_LOG_CHANNEL = "mod-logs";
 const PROOF_CHANNEL = "proof";
@@ -241,6 +243,165 @@ function topicSet(topic, key, value) {
   return parts.join(";");
 }
 
+const ticketMetaCache = new Map();
+
+function isTicketChannel(channel) {
+  return channel?.type === ChannelType.GuildText && /^ticket-\d+-/.test(channel.name || "");
+}
+
+function findTicketDataChannel(guild) {
+  return (
+    guild.channels.cache.find(
+      (c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === TICKET_DATA_CHANNEL
+    ) ?? null
+  );
+}
+
+function ticketNumFromName(name) {
+  const m = String(name || "").match(/^ticket-(\d+)-/);
+  return m ? m[1] : null;
+}
+
+function ticketOwnerFromOverwrites(channel) {
+  try {
+    const hit = channel.permissionOverwrites?.cache?.find(
+      (o) => o.type === 1 && o.allow?.has?.(ViewChannel)
+    );
+    return hit?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function metaFromTopic(topic) {
+  const owner = topicGet(topic, "ticket-owner");
+  if (!owner) return null;
+  const dec = (value) => {
+    if (!value) return null;
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  };
+  return {
+    channel: null,
+    owner,
+    num: topicGet(topic, "ticket-num") || null,
+    reddit: dec(topicGet(topic, "reddit")),
+    redditname: dec(topicGet(topic, "redditname")),
+    redditcreated: topicGet(topic, "redditcreated") || null,
+    redditkarma: topicGet(topic, "redditkarma") || null,
+    claimed: topicGet(topic, "claimed") || null,
+    claimedat: topicGet(topic, "claimedat") || null,
+  };
+}
+
+async function saveTicketMeta(guild, channelId, meta) {
+  meta.channel = channelId;
+  const prev = ticketMetaCache.get(channelId);
+  if (prev?.metaMessageId) meta.metaMessageId = prev.metaMessageId;
+  ticketMetaCache.set(channelId, meta);
+  const dataChannel = findTicketDataChannel(guild);
+  if (!dataChannel) {
+    console.warn(`#${TICKET_DATA_CHANNEL} not found; ticket metadata kept in memory only.`);
+    return;
+  }
+  const payload = { content: JSON.stringify(meta) };
+  try {
+    if (meta.metaMessageId) {
+      const edited = await dataChannel.messages.edit(meta.metaMessageId, payload);
+      meta.metaMessageId = edited.id;
+    } else {
+      const sent = await dataChannel.send(payload);
+      meta.metaMessageId = sent.id;
+    }
+  } catch {
+    const sent = await dataChannel.send(payload).catch((e) => {
+      console.warn("ticket metadata save failed:", e.message);
+      return null;
+    });
+    if (sent) meta.metaMessageId = sent.id;
+  }
+}
+
+async function deleteTicketMeta(guild, channelId) {
+  const meta = ticketMetaCache.get(channelId);
+  ticketMetaCache.delete(channelId);
+  if (!meta?.metaMessageId) return;
+  const dataChannel = findTicketDataChannel(guild);
+  if (!dataChannel) return;
+  await dataChannel.messages.delete(meta.metaMessageId).catch(() => {});
+}
+
+async function ensureTicketMeta(guild, channel) {
+  let meta = ticketMetaCache.get(channel.id);
+  if (meta) return meta;
+  meta = metaFromTopic(channel.topic);
+  if (!meta) {
+    meta = {
+      channel: channel.id,
+      owner: ticketOwnerFromOverwrites(channel),
+      num: ticketNumFromName(channel.name),
+      claimed: null,
+      claimedat: null,
+    };
+  }
+  if (meta?.owner) await saveTicketMeta(guild, channel.id, meta);
+  return meta;
+}
+
+async function loadTicketMeta(guild) {
+  ticketMetaCache.clear();
+  const dataChannel = findTicketDataChannel(guild);
+  if (!dataChannel) console.warn(`#${TICKET_DATA_CHANNEL} not found; run setup-server.mjs.`);
+  if (dataChannel) {
+    let before;
+    for (let page = 0; page < 10; page++) {
+      const batch = await dataChannel.messages
+        .fetch({ limit: 100, ...(before ? { before } : {}) })
+        .catch(() => null);
+      if (!batch || batch.size === 0) break;
+      for (const message of batch.values()) {
+        try {
+          const meta = JSON.parse(message.content);
+          if (meta?.channel && meta?.owner) {
+            meta.metaMessageId = message.id;
+            ticketMetaCache.set(meta.channel, meta);
+          }
+        } catch {}
+      }
+      before = batch.last().id;
+      if (batch.size < 100) break;
+    }
+  }
+  for (const channel of guild.channels.cache.values()) {
+    if (!isTicketChannel(channel)) continue;
+    if (ticketMetaCache.has(channel.id)) {
+      if (channel.topic !== TICKET_TOPIC_TEXT) await channel.setTopic(TICKET_TOPIC_TEXT).catch(() => {});
+      continue;
+    }
+    const legacy = metaFromTopic(channel.topic);
+    if (legacy) {
+      legacy.channel = channel.id;
+      await saveTicketMeta(guild, channel.id, legacy);
+      await channel.setTopic(TICKET_TOPIC_TEXT).catch(() => {});
+      console.log(`Migrated ticket metadata for #${channel.name}.`);
+    }
+  }
+  console.log(`Ticket metadata loaded: ${ticketMetaCache.size} open ticket(s).`);
+}
+
+function findOpenTicketForUser(guild, userId) {
+  for (const channel of guild.channels.cache.values()) {
+    if (!isTicketChannel(channel)) continue;
+    const meta = ticketMetaCache.get(channel.id) ?? metaFromTopic(channel.topic);
+    const owner = meta?.owner ?? ticketOwnerFromOverwrites(channel);
+    if (owner === userId) return channel;
+  }
+  return null;
+}
+
 function unixTs(ms) {
   return `<t:${Math.floor(ms / 1000)}:f>`;
 }
@@ -300,19 +461,21 @@ function ticketOverwrites(guild, ownerId) {
 
 async function syncTicketPrivacy(guild) {
   for (const ch of guild.channels.cache.values()) {
-    if (ch.type !== ChannelType.GuildText) continue;
-    const ownerId = topicGet(ch.topic, "ticket-owner");
+    if (!isTicketChannel(ch)) continue;
+    const meta = ticketMetaCache.get(ch.id) ?? metaFromTopic(ch.topic);
+    const ownerId = meta?.owner ?? ticketOwnerFromOverwrites(ch);
     if (!ownerId) continue;
-    await ch.edit({ permissionOverwrites: ticketOverwrites(guild, ownerId) }).catch((e) =>
-      console.warn(`privacy sync failed for #${ch.name}: ${e.message}`)
-    );
+    await ch
+      .edit({ permissionOverwrites: ticketOverwrites(guild, ownerId), topic: TICKET_TOPIC_TEXT })
+      .catch((e) => console.warn(`privacy sync failed for #${ch.name}: ${e.message}`));
   }
 }
 
 async function scanHighestTicketNumber(guild) {
   let max = 0;
   for (const ch of guild.channels.cache.values()) {
-    const num = topicGet(ch.topic, "ticket-num");
+    if (!isTicketChannel(ch)) continue;
+    const num = ticketNumFromName(ch.name) || ticketMetaCache.get(ch.id)?.num;
     if (num && /^\d+$/.test(num)) max = Math.max(max, Number(num));
   }
   const logChannel = findLogChannel(guild);
@@ -661,9 +824,7 @@ async function buildTranscript(channel) {
 }
 
 async function openTicketButton(interaction) {
-  const existing = interaction.guild.channels.cache.find(
-    (c) => c.type === ChannelType.GuildText && c.topic?.startsWith(`ticket-owner:${interaction.user.id}`)
-  );
+  const existing = findOpenTicketForUser(interaction.guild, interaction.user.id);
   if (existing) {
     return interaction.reply({ content: `You already have an open ticket: <#${existing.id}>`, flags: MessageFlags.Ephemeral });
   }
@@ -687,9 +848,7 @@ async function createTicketFromModal(interaction, redditRaw) {
   const member = interaction.member;
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  const existing = guild.channels.cache.find(
-    (c) => c.type === ChannelType.GuildText && c.topic?.startsWith(`ticket-owner:${member.id}`)
-  );
+  const existing = findOpenTicketForUser(guild, member.id);
   if (existing) {
     return interaction.editReply({ content: `You already have an open ticket: <#${existing.id}>` });
   }
@@ -715,26 +874,25 @@ async function createTicketFromModal(interaction, redditRaw) {
   const ticketNumber = ++highestTicketNumber;
   const numStr = String(ticketNumber).padStart(4, "0");
 
-  const topicParts = [
-    `ticket-owner:${member.id}`,
-    `ticket-num:${numStr}`,
-    `reddit:${encodeURIComponent(parsed.url)}`,
-  ];
-  if (lookup.status === "ok") {
-    topicParts.push(
-      `redditname:${encodeURIComponent(lookup.username)}`,
-      `redditcreated:${lookup.createdUtc}`,
-      `redditkarma:${lookup.totalKarma}`
-    );
-  }
-
   const channel = await guild.channels.create({
     name: `ticket-${numStr}-${sanitizeName(member.user.username)}`,
     type: ChannelType.GuildText,
     parent: category?.id,
-    topic: topicParts.join(";"),
+    topic: TICKET_TOPIC_TEXT,
     permissionOverwrites: ticketOverwrites(guild, member.id),
     reason: `Ticket #${numStr} opened by ${member.user.tag}`,
+  });
+
+  await saveTicketMeta(guild, channel.id, {
+    channel: channel.id,
+    owner: member.id,
+    num: numStr,
+    reddit: parsed.url,
+    redditname: lookup.status === "ok" ? lookup.username : null,
+    redditcreated: lookup.status === "ok" ? String(lookup.createdUtc) : null,
+    redditkarma: lookup.status === "ok" ? String(lookup.totalKarma) : null,
+    claimed: null,
+    claimedat: null,
   });
 
   const displayName = lookup.status === "ok" ? lookup.username : parsed.username;
@@ -797,13 +955,18 @@ async function claimTicket(interaction) {
   if (!isAdmin(interaction.member)) {
     return interaction.reply({ content: "Only admins can claim tickets.", flags: MessageFlags.Ephemeral });
   }
-  const claimedId = topicGet(channel.topic, "claimed");
-  if (claimedId) {
-    return interaction.reply({ content: `Already claimed by <@${claimedId}>.`, flags: MessageFlags.Ephemeral });
+  const meta = (await ensureTicketMeta(guild, channel)) || {
+    channel: channel.id,
+    owner: ticketOwnerFromOverwrites(channel),
+    num: ticketNumFromName(channel.name),
+  };
+  if (meta.claimed) {
+    return interaction.reply({ content: `Already claimed by <@${meta.claimed}>.`, flags: MessageFlags.Ephemeral });
   }
-  let topic = topicSet(channel.topic || "", "claimed", interaction.user.id);
-  topic = topicSet(topic, "claimedat", String(Math.floor(Date.now() / 1000)));
-  await channel.setTopic(topic).catch(() => {});
+  meta.claimed = interaction.user.id;
+  meta.claimedat = String(Math.floor(Date.now() / 1000));
+  await saveTicketMeta(guild, channel.id, meta);
+  if (channel.topic !== TICKET_TOPIC_TEXT) await channel.setTopic(TICKET_TOPIC_TEXT).catch(() => {});
   await channel.send(`${interaction.user} claimed this ticket.`);
   return interaction.reply({ content: "You claimed this ticket.", flags: MessageFlags.Ephemeral });
 }
@@ -814,7 +977,8 @@ async function closeConfirmPrompt(interaction) {
   if (!channel) {
     return interaction.reply({ content: "Ticket channel no longer exists.", flags: MessageFlags.Ephemeral });
   }
-  const ownerId = topicGet(channel.topic, "ticket-owner");
+  const meta = await ensureTicketMeta(interaction.guild, channel);
+  const ownerId = meta?.owner ?? ticketOwnerFromOverwrites(channel);
   const allowed = isAdmin(interaction.member) || interaction.user.id === ownerId;
   if (!allowed) {
     return interaction.reply({ content: "Only an admin or the ticket owner can close this ticket.", flags: MessageFlags.Ephemeral });
@@ -843,7 +1007,8 @@ async function closeTicket(interaction) {
   if (!channel) {
     return interaction.update({ content: "Ticket channel no longer exists.", components: [] });
   }
-  const ownerId = topicGet(channel.topic, "ticket-owner");
+  const meta = await ensureTicketMeta(guild, channel);
+  const ownerId = meta?.owner ?? ticketOwnerFromOverwrites(channel);
   const allowed = isAdmin(interaction.member) || interaction.user.id === ownerId;
   if (!allowed) {
     return interaction.reply({ content: "Not allowed.", flags: MessageFlags.Ephemeral });
@@ -853,21 +1018,17 @@ async function closeTicket(interaction) {
   const { text, count } = await buildTranscript(channel);
   const logChannel = findLogChannel(guild);
   if (logChannel) {
-    const num = topicGet(channel.topic, "ticket-num") || "0000";
-    const claimedId = topicGet(channel.topic, "claimed");
-    const claimedAt = Number(topicGet(channel.topic, "claimedat") || 0) * 1000;
-    const encodedUrl = topicGet(channel.topic, "reddit");
-    let redditUrl = null;
-    try {
-      redditUrl = encodedUrl ? decodeURIComponent(encodedUrl) : null;
-    } catch {}
-    const rName = topicGet(channel.topic, "redditname");
-    const rCreated = topicGet(channel.topic, "redditcreated");
-    const rKarma = topicGet(channel.topic, "redditkarma");
+    const num = meta?.num || ticketNumFromName(channel.name) || "0000";
+    const claimedId = meta?.claimed;
+    const claimedAt = Number(meta?.claimedat || 0) * 1000;
+    const redditUrl = meta?.reddit || null;
+    const rName = meta?.redditname;
+    const rCreated = meta?.redditcreated;
+    const rKarma = meta?.redditkarma;
     let redditAccount = "not verified";
     try {
       if (rName && rCreated && rKarma) {
-        redditAccount = `u/${decodeURIComponent(rName)} · joined <t:${rCreated}:D> · ${Number(rKarma).toLocaleString()} karma`;
+        redditAccount = `u/${rName} · joined <t:${rCreated}:D> · ${Number(rKarma).toLocaleString()} karma`;
       }
     } catch {}
 
@@ -894,6 +1055,7 @@ async function closeTicket(interaction) {
     await logChannel.send({ embeds: [embed], files: [file] }).catch((e) => console.warn("log send failed:", e.message));
   }
   await channel.delete(`Ticket closed by ${interaction.user.tag}`).catch((e) => console.warn("delete failed:", e.message));
+  await deleteTicketMeta(guild, channelId);
 }
 
 // --- /stats -----------------------------------------------------------------
@@ -941,9 +1103,7 @@ async function handleStats(interaction) {
   }
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const guild = interaction.guild;
-  const open = guild.channels.cache.filter(
-    (c) => c.type === ChannelType.GuildText && c.topic?.startsWith("ticket-owner:")
-  ).size;
+  const open = guild.channels.cache.filter((c) => isTicketChannel(c)).size;
   const closed = await collectClosedTickets(guild);
   const now = Date.now();
   const startOfDay = new Date();
@@ -1284,6 +1444,7 @@ client.once(Events.ClientReady, async (c) => {
     return;
   }
   console.log(`Guild: ${guild.name} (${guild.id})`);
+  await loadTicketMeta(guild).catch((e) => console.warn("ticket metadata load failed:", e.message));
   await scanHighestTicketNumber(guild).catch((e) => console.warn("scan failed:", e.message));
   await syncTicketPrivacy(guild).catch((e) => console.warn("privacy sync failed:", e.message));
   await guild.commands

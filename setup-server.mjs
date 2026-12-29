@@ -154,6 +154,7 @@ const STRUCTURE = [
       { name: "staff-chat" },
       { name: "staff-commands" },
       { name: "mod-logs", adminOnly: true },
+      { name: "ticket-data", adminOnly: true },
     ],
   },
 ];
