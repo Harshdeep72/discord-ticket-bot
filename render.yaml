@@ -1,12 +1,11 @@
 services:
   - type: web
     name: discord-ticket-bot
-    runtime: node
+    runtime: docker
+    dockerfilePath: ./Dockerfile
     plan: free
     region: singapore
     branch: main
-    buildCommand: npm ci --omit=dev
-    startCommand: node ticket-bot.mjs
     healthCheckPath: /
     autoDeploy: true
     envVars:
@@ -14,5 +13,5 @@ services:
         sync: false
       - key: GUILD_ID
         value: "1587332787067813960"
-      - key: NODE_VERSION
-        value: "22"
+      - key: REDDIT_SESSIONS
+        sync: false

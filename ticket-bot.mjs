@@ -8,6 +8,9 @@
 
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
+import { execFile } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const envUrl = new URL(".env", import.meta.url);
 if (existsSync(envUrl)) process.loadEnvFile(envUrl);
@@ -207,6 +210,8 @@ async function scanHighestTicketNumber(guild) {
 // --- Reddit lookup ----------------------------------------------------------
 
 const REDDIT_UA = "web:discord-ticket-bot:v1.0 (support ticket vetting)";
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const REDDIT_HELPER = join(SCRIPT_DIR, "reddit_lookup.py");
 const REDDIT_ENDPOINTS = [
   (u) => `https://www.reddit.com/user/${encodeURIComponent(u)}/about.json?raw_json=1`,
   (u) => `https://old.reddit.com/user/${encodeURIComponent(u)}/about.json?raw_json=1`,
@@ -236,6 +241,27 @@ async function getRedditToken() {
   redditToken = data.access_token;
   redditTokenExp = Date.now() + (Number(data.expires_in) || 3600) * 1000;
   return redditToken;
+}
+
+function lookupRedditViaCookies(username) {
+  if (!process.env.REDDIT_SESSIONS) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    execFile(
+      "python3",
+      [REDDIT_HELPER, username],
+      { env: process.env, timeout: 15000, maxBuffer: 256 * 1024 },
+      (err, stdout, stderr) => {
+        const errTail = String(stderr || "").trim().split("\n").pop();
+        if (errTail) console.warn(`reddit helper stderr: ${errTail.slice(0, 200)}`);
+        try {
+          const parsed = JSON.parse(String(stdout || "").trim());
+          if (parsed && typeof parsed.status === "string") return resolve(parsed);
+        } catch {}
+        const reason = err ? (err.killed ? "helper timeout" : `helper ${err.code || "error"}`) : "helper bad output";
+        resolve({ status: "unavailable", reason });
+      }
+    );
+  });
 }
 
 function parseRedditAbout(json) {
@@ -274,6 +300,17 @@ async function lookupReddit(username) {
     }
   } catch (err) {
     lastReason = `oauth ${err.name === "TimeoutError" ? "timeout" : err.message}`;
+  }
+
+  // Preferred on cloud IPs: authenticated reddit_session cookies + curl_cffi Chrome TLS.
+  try {
+    const cookieResult = await lookupRedditViaCookies(username);
+    if (cookieResult) {
+      if (cookieResult.status === "ok" || cookieResult.status === "missing") return cookieResult;
+      lastReason = `cookies ${cookieResult.reason || "unavailable"}`;
+    }
+  } catch (err) {
+    lastReason = `cookies ${err.message}`;
   }
 
   for (const build of REDDIT_ENDPOINTS) {
@@ -811,9 +848,13 @@ client.once(Events.ClientReady, async (c) => {
     .then(() => console.log("Slash command /stats registered."))
     .catch((e) => console.warn("command register failed:", e.message));
   await ensurePanel(guild).catch((e) => console.warn("panel error:", e.message));
+  console.log(`Reddit cookie sessions: ${process.env.REDDIT_SESSIONS ? "configured" : "not set"}`);
   lookupReddit("reddit")
     .then((r) => console.log(`Reddit lookup self-test: ${r.status}${r.username ? " " + r.username : r.reason ? " (" + r.reason + ")" : ""}`))
     .catch((e) => console.warn("Reddit self-test error:", e.message));
+  lookupReddit("zz_no_such_user_7f3c9a")
+    .then((r) => console.log(`Reddit missing self-test: ${r.status}${r.reason ? " (" + r.reason + ")" : ""}`))
+    .catch((e) => console.warn("Reddit missing self-test error:", e.message));
 });
 
 client.on(Events.Error, (err) => console.error("client error:", err));
