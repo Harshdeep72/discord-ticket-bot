@@ -129,7 +129,18 @@ const STRUCTURE = [
       { name: "welcome", locked: true },
       { name: "rules", locked: true },
       { name: "announcements", locked: true },
+    ],
+  },
+  {
+    category: "📋 Tasks",
+    channels: [
       { name: "task", adminWrite: true },
+    ],
+  },
+  {
+    category: "📊 Stats",
+    channels: [
+      { name: "Homies: 0", type: 2, statChannel: true },
     ],
   },
   {
@@ -197,6 +208,12 @@ function guildOverwrites(roleByName, everyoneId) {
         ow(everyoneId, bits(B.view, B.read), bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone)),
         ow(roleId("Member"), bits(B.view, B.read), bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone)),
         ow(roleId("Moderator"), bits(B.send, B.addReact, B.embed, B.attach), 0n),
+      ];
+    }
+    if (spec.statChannel) {
+      return [
+        ow(everyoneId, B.view, B.connect),
+        ow(roleId("Member"), B.view, B.connect),
       ];
     }
     if (spec.adminWrite) {
@@ -338,23 +355,31 @@ async function main() {
 
     for (const chSpec of catSpec.channels) {
       const key = `${cat.id}:${chSpec.name}`;
+      const channelType = chSpec.type ?? 0;
       const body = {
         name: chSpec.name,
-        type: 0,
+        type: channelType,
         parent_id: cat.id,
       };
+      if (chSpec.topic) body.topic = chSpec.topic;
       const ow = make(chSpec);
       if (ow) body.permission_overwrites = ow;
 
-      const existing = channelByKey.get(key) || existingChannels.find((c) => c.name === chSpec.name && c.type === 0);
+      const existing = chSpec.statChannel
+        ? existingChannels.find(
+            (c) => c.type === 2 && (c.name.startsWith("Homies:") || (c.parent_id === cat.id && c.type === 2))
+          ) ?? channelByKey.get(key)
+        : channelByKey.get(key) || existingChannels.find((c) => c.name === chSpec.name && c.type === channelType);
       if (existing) {
-        await api(`/channels/${existing.id}`, { method: "PATCH", body });
+        // Keep the live member-count label when the bot has already renamed it.
+        const patch = chSpec.statChannel ? { ...body, name: existing.name } : body;
+        await api(`/channels/${existing.id}`, { method: "PATCH", body: patch });
         channelByKey.set(key, existing);
-        console.log(`    channel updated: #${chSpec.name}`);
+        console.log(`    channel updated: ${channelType === 2 ? "🔒 " : "#"}${existing.name}`);
       } else {
         const created = await api(`/guilds/${guild.id}/channels`, { method: "POST", body });
         channelByKey.set(key, created);
-        console.log(`    channel created: #${chSpec.name}`);
+        console.log(`    channel created: ${channelType === 2 ? "🔒 " : "#"}${chSpec.name}`);
       }
       await sleep(250);
     }

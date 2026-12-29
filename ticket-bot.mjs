@@ -62,6 +62,7 @@ const LOG_CHANNEL = "ticket-logs";
 const TICKET_DATA_CHANNEL = "ticket-data";
 const TICKET_TOPIC_TEXT = "Private support ticket — only you and the admin team can see this channel.";
 const WELCOME_CHANNEL = "welcome";
+const STAT_CHANNEL_PREFIX = "Homies:";
 const MOD_LOG_CHANNEL = "mod-logs";
 const PROOF_CHANNEL = "proof";
 const RULES_CHANNEL = "rules";
@@ -117,6 +118,23 @@ async function findWelcomeChannel(guild) {
       (c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === WELCOME_CHANNEL
     ) ?? null
   );
+}
+
+async function findStatChannel(guild) {
+  const match = (c) => c && c.type === ChannelType.GuildVoice && c.name.startsWith(STAT_CHANNEL_PREFIX);
+  const cached = guild.channels.cache.find(match);
+  if (cached) return cached;
+  const fetched = await guild.channels.fetch().catch(() => null);
+  return fetched?.find(match) ?? null;
+}
+
+async function updateMemberCount(guild) {
+  if (!guild) return;
+  const channel = await findStatChannel(guild);
+  if (!channel) return;
+  const name = `${STAT_CHANNEL_PREFIX} ${guild.memberCount}`;
+  if (channel.name === name) return;
+  await channel.setName(name).catch((e) => console.warn("member count rename failed:", e.message));
 }
 
 function cut(value, max = 1024) {
@@ -1425,7 +1443,12 @@ client.on(Events.GuildMemberAdd, async (member) => {
   await sendModLog(member.guild, embed);
 });
 
+client.on(Events.GuildMemberAdd, async (member) => {
+  await updateMemberCount(member.guild).catch((e) => console.warn("member count update failed:", e.message));
+});
+
 client.on(Events.GuildMemberRemove, async (member) => {
+  await updateMemberCount(member.guild).catch((e) => console.warn("member count update failed:", e.message));
   if (member.user.bot) return;
   const roles = member.roles?.cache
     ? member.roles.cache.filter((r) => r.id !== member.guild.id).map((r) => `<@&${r.id}>`).join(" ")
@@ -1593,6 +1616,10 @@ client.once(Events.ClientReady, async (c) => {
   await ensurePanel(guild).catch((e) => console.warn("panel error:", e.message));
   await ensureRules(guild).catch((e) => console.warn("rules error:", e.message));
   await loadAnnouncedMilestones(guild).catch((e) => console.warn("milestone load error:", e.message));
+  await updateMemberCount(guild).catch((e) => console.warn("member count update failed:", e.message));
+  const statChannel = await findStatChannel(guild).catch(() => null);
+  console.log(statChannel ? `Member count channel: ${statChannel.name} (${statChannel.id})` : `Member count channel starting with "${STAT_CHANNEL_PREFIX}" not found.`);
+  setInterval(() => updateMemberCount(resolveGuild()).catch(() => {}), 5 * 60 * 1000);
   const modLogChannel = findTextChannel(guild, MOD_LOG_CHANNEL);
   console.log(modLogChannel ? `Mod log channel: #${modLogChannel.name} (${modLogChannel.id})` : `Mod log channel #${MOD_LOG_CHANNEL} not found.`);
   const welcomeChannel = await findWelcomeChannel(guild).catch(() => null);
@@ -1613,7 +1640,7 @@ if (process.env.PORT) {
   const port = Number(process.env.PORT);
   createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("ok tickets-category-v2");
+    res.end("ok member-count-v1");
   }).listen(port, "0.0.0.0", () => console.log(`Health server listening on :${port}`));
 }
 
