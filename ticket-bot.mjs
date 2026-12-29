@@ -1613,7 +1613,7 @@ if (process.env.PORT) {
   const port = Number(process.env.PORT);
   createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("ok");
+    res.end("ok tickets-category-v2");
   }).listen(port, "0.0.0.0", () => console.log(`Health server listening on :${port}`));
 }
 
