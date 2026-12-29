@@ -137,6 +137,8 @@ async function updateMemberCount(guild) {
   await channel.setName(name).catch((e) => console.warn("member count rename failed:", e.message));
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 function cut(value, max = 1024) {
   const text = String(value ?? "");
   if (!text) return "(empty)";
@@ -884,6 +886,95 @@ async function handleRulesAccept(interaction) {
   });
 }
 
+async function getUnverifiedMembers(guild) {
+  const memberRole = await findMemberRole(guild);
+  const members = await guild.members.fetch().catch(() => guild.members.cache);
+  if (!memberRole) return [];
+  return [...members.values()]
+    .filter(
+      (m) =>
+        !m.user.bot &&
+        !m.roles.cache.has(memberRole.id) &&
+        !isStaff(m)
+    )
+    .sort((a, b) => (a.joinedTimestamp ?? 0) - (b.joinedTimestamp ?? 0));
+}
+
+async function handleUnverified(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({ content: "Staff only.", flags: MessageFlags.Ephemeral });
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const guild = interaction.guild;
+  const list = await getUnverifiedMembers(guild);
+  const rules = findTextChannel(guild, RULES_CHANNEL);
+  if (!list.length) {
+    return interaction.editReply({ content: "Everyone has agreed to the rules — no unverified members." });
+  }
+  const mentions = list.map((m) => `<@${m.id}>`);
+  const shown = cut(mentions.slice(0, 80).join(" "), 3500);
+  const embed = new EmbedBuilder()
+    .setTitle("Unverified Members")
+    .setColor(0xf1c40f)
+    .setDescription(
+      `**${list.length}** member${list.length === 1 ? "" : "s"} haven't clicked **Agree to Rules** yet:\n\n${shown}` +
+        (list.length > 80 ? `\n\n…and ${list.length - 80} more.` : "")
+    )
+    .setFooter({ text: `Use /nudge to DM all of them${rules ? ` • #rules: ${rules.id}` : ""}` })
+    .setTimestamp();
+  return interaction.editReply({ embeds: [embed] });
+}
+
+async function handleNudge(interaction) {
+  if (!isAdmin(interaction.member)) {
+    return interaction.reply({ content: "Admin only.", flags: MessageFlags.Ephemeral });
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const guild = interaction.guild;
+  const list = await getUnverifiedMembers(guild);
+  if (!list.length) {
+    return interaction.editReply({ content: "Everyone has agreed to the rules — nothing to send." });
+  }
+  const rules = findTextChannel(guild, RULES_CHANNEL);
+  let inviteLink = null;
+  if (rules) {
+    const invite = await rules
+      .createInvite({ maxAge: 0, maxUses: 0, unique: false, reason: "Unverified member rules reminder" })
+      .catch((e) => {
+        console.warn("rules invite create failed:", e.message);
+        return null;
+      });
+    if (invite) inviteLink = `https://discord.gg/${invite.code}`;
+    else inviteLink = `https://discord.com/channels/${guild.id}/${rules.id}`;
+  }
+  const lines = [
+    "Hey! You're in **Sidehustle Hub** but haven't accepted the rules yet.",
+    rules
+      ? `Please open <#${rules.id}> and click **Agree to Rules** so you can chat in the community and open support tickets.`
+      : "Please open #rules and click **Agree to Rules** so you can chat and open support tickets.",
+  ];
+  if (inviteLink) lines.push(inviteLink);
+  const content = lines.join("\n");
+  const sent = [];
+  const failed = [];
+  for (const member of list) {
+    try {
+      await member.send({ content, allowedMentions: { parse: [] } });
+      sent.push(member.id);
+    } catch {
+      failed.push(member.id);
+    }
+    await sleep(400);
+  }
+  const parts = [`Sent reminder DM to **${sent.length}** unverified member${sent.length === 1 ? "" : "s"}.`];
+  if (failed.length) {
+    parts.push(
+      `Couldn't DM **${failed.length}** (closed DMs): ${cut(failed.map((id) => `<@${id}>`).join(" "), 1800)}\nMention them in ${rules ? `<#${rules.id}>` : "#rules"} to reach them.`
+    );
+  }
+  return interaction.editReply({ content: cut(parts.join("\n\n"), 4000) });
+}
+
 async function syncKarmaRole(guild, member, totalKarma) {
   const fresh = (await guild.members.fetch(member.id).catch(() => null)) ?? member;
   member = fresh;
@@ -1384,6 +1475,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isChatInputCommand() && interaction.commandName === "purge") {
       return await handlePurge(interaction);
     }
+    if (interaction.isChatInputCommand() && interaction.commandName === "unverified") {
+      return await handleUnverified(interaction);
+    }
+    if (interaction.isChatInputCommand() && interaction.commandName === "nudge") {
+      return await handleNudge(interaction);
+    }
     if (interaction.isModalSubmit() && interaction.customId === "ticket_modal") {
       const redditLink = interaction.fields.getTextInputValue("reddit_link");
       return await createTicketFromModal(interaction, redditLink);
@@ -1588,6 +1685,14 @@ client.once(Events.ClientReady, async (c) => {
             required: false,
           },
         ],
+      },
+      {
+        name: "unverified",
+        description: "List members who haven't accepted the rules (staff only)",
+      },
+      {
+        name: "nudge",
+        description: "DM unverified members a reminder to click Agree to Rules (Admin only)",
       },
       {
         name: "purge",
