@@ -63,6 +63,12 @@ const MOD_LOG_CHANNEL = "mod-logs";
 const RULES_CHANNEL = "rules";
 const ANNOUNCE_CHANNEL = "announcements";
 const MILESTONES = [10, 25, 50, 100];
+const RULES_AGREE_ID = "rules_accept";
+const KARMA_ROLES = [
+  { name: "1k karma", min: 1000 },
+  { name: "5k karma", min: 5000 },
+  { name: "10k karma", min: 10000 },
+];
 const MEMBER_ROLE = "Member";
 const STAFF_ROLE_NAMES = ["Support Team", "Moderator"];
 const ADMIN_ROLE = "Admin";
@@ -126,7 +132,10 @@ const RULES_TITLE = "Server Rules";
 function buildRulesEmbed() {
   const embed = new EmbedBuilder()
     .setTitle(RULES_TITLE)
-    .setDescription("Welcome to **Sidehustle Hub**. Follow these rules to keep the server clean and useful for everyone.")
+    .setDescription(
+      "Welcome to **Sidehustle Hub**. Follow these rules to keep the server clean and useful for everyone.\n" +
+        "Click **Agree to Rules** below to unlock the community channels."
+    )
     .setColor(0x3498db)
     .addFields(
       { name: "1. Respect everyone", value: "No harassment, hate speech, slurs, threats, or personal attacks. Disagree without going after the person." },
@@ -154,7 +163,10 @@ async function ensureRules(guild) {
   const existing = recent?.find(
     (m) => m.author.id === client.user.id && m.embeds.some((e) => e.title === RULES_TITLE)
   );
-  const payload = { embeds: [buildRulesEmbed()] };
+  const agreeRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(RULES_AGREE_ID).setLabel("Agree to Rules").setStyle(ButtonStyle.Success)
+  );
+  const payload = { embeds: [buildRulesEmbed()], components: [agreeRow] };
   if (existing) {
     await existing.edit(payload).catch((e) => console.warn("rules edit failed:", e.message));
     console.log("Rules refreshed.");
@@ -547,8 +559,10 @@ async function sendWelcome(member) {
   const lines = [
     `Hey ${member}, welcome to **Sidehustle Hub**!`,
     "",
-    rules ? `Read <#${rules.id}> to see how things work here.` : "Read the #rules channel to see how things work here.",
-    `Chat with the community in ${general ? `<#${general.id}>` : "#general"} or ${offTopic ? `<#${offTopic.id}>` : "#off-topic"} — and open a private ticket${ticketPanel ? ` from <#${ticketPanel.id}>` : " from #create-ticket"} whenever you need help.`,
+    rules
+      ? `Head to <#${rules.id}> and click **Agree to Rules** to unlock the community channels.`
+      : "Head to #rules and click **Agree to Rules** to unlock the community channels.",
+    `Once verified, chat in ${general ? `<#${general.id}>` : "#general"} or ${offTopic ? `<#${offTopic.id}>` : "#off-topic"} — and open a private ticket${ticketPanel ? ` from <#${ticketPanel.id}>` : " from #create-ticket"} whenever you need help.`,
   ];
   const embed = new EmbedBuilder()
     .setTitle("Welcome to Sidehustle Hub!")
@@ -563,26 +577,62 @@ async function sendWelcome(member) {
   return true;
 }
 
-async function assignMemberRoleToHumans(guild) {
+async function handleRulesAccept(interaction) {
+  const guild = interaction.guild;
+  const member = (await guild.members.fetch(interaction.user.id).catch(() => null)) ?? interaction.member;
   const role = await findMemberRole(guild);
   if (!role) {
-    console.warn(`Member role "${MEMBER_ROLE}" not found.`);
-    return;
+    return interaction.reply({ content: "Member role is not configured. Ping an admin.", flags: MessageFlags.Ephemeral });
   }
-  const members = await guild.members.fetch().catch(() => null);
-  if (!members) return;
-  let added = 0;
-  let failed = 0;
-  for (const member of members.values()) {
-    if (member.user.bot || member.roles.cache.has(role.id)) continue;
-    try {
-      await member.roles.add(role, "Auto-assign Member role");
-      added++;
-    } catch {
-      failed++;
+  if (member.roles.cache.has(role.id)) {
+    return interaction.reply({ content: "You already agreed to the rules — you're all set.", flags: MessageFlags.Ephemeral });
+  }
+  try {
+    await member.roles.add(role, "Accepted server rules");
+  } catch (err) {
+    console.warn(`Rules accept role add failed for ${interaction.user.tag}: ${err.message}`);
+    return interaction.reply({ content: "Could not assign the Member role. Ping an admin.", flags: MessageFlags.Ephemeral });
+  }
+  const embed = new EmbedBuilder()
+    .setTitle("Member Verified")
+    .setColor(0x2ecc71)
+    .addFields(
+      { name: "Member", value: `${interaction.user} (${interaction.user.tag})`, inline: true },
+      { name: "User ID", value: interaction.user.id, inline: true }
+    )
+    .setTimestamp();
+  await sendModLog(guild, embed);
+  return interaction.reply({
+    content: "Rules accepted — welcome to Sidehustle Hub. You now have access to the community channels.",
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
+async function syncKarmaRole(guild, member, totalKarma) {
+  const fresh = (await guild.members.fetch(member.id).catch(() => null)) ?? member;
+  member = fresh;
+  const eligible = KARMA_ROLES.filter((tier) => totalKarma >= tier.min).pop() ?? null;
+  const roles = await guild.roles.fetch().catch(() => null);
+  if (!roles) return;
+  const target = eligible ? roles.find((r) => r.name === eligible.name) ?? null : null;
+  if (eligible && !target) {
+    console.warn(`Karma role "${eligible.name}" not found.`);
+  }
+  const otherIds = KARMA_ROLES.filter((tier) => tier.name !== eligible?.name)
+    .map((tier) => roles.find((r) => r.name === tier.name)?.id)
+    .filter(Boolean);
+  const removeIds = member.roles.cache.filter((r) => otherIds.includes(r.id)).map((r) => r.id);
+  try {
+    if (target && !member.roles.cache.has(target.id)) {
+      await member.roles.add(target, `Reddit karma ${totalKarma}`);
+      console.log(`Assigned karma role "${target.name}" to ${member.user.tag} (${totalKarma} karma)`);
     }
+    if (removeIds.length) {
+      await member.roles.remove(removeIds, `Reddit karma tier updated (${totalKarma})`);
+    }
+  } catch (err) {
+    console.warn(`Karma role sync failed for ${member.user.tag}: ${err.message}`);
   }
-  console.log(`Member role sync: ${added} added, ${failed} failed`);
 }
 
 async function buildTranscript(channel) {
@@ -644,6 +694,9 @@ async function createTicketFromModal(interaction, redditRaw) {
   }
 
   const lookup = await lookupReddit(parsed.username);
+  if (lookup.status === "ok") {
+    await syncKarmaRole(guild, member, lookup.totalKarma).catch(() => {});
+  }
   if (lookup.status === "missing") {
     const retry = new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId("ticket_open").setLabel("Try Again").setStyle(ButtonStyle.Secondary)
@@ -1054,6 +1107,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return await createTicketFromModal(interaction, redditLink);
     }
     if (!interaction.isButton()) return;
+    if (interaction.customId === RULES_AGREE_ID) return await handleRulesAccept(interaction);
     if (interaction.customId === "ticket_open") return await openTicketButton(interaction);
     if (interaction.customId.startsWith("ticket_claim:")) return await claimTicket(interaction);
     if (interaction.customId.startsWith("ticket_close:")) return await closeConfirmPrompt(interaction);
@@ -1073,17 +1127,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
 client.on(Events.GuildMemberAdd, async (member) => {
   if (member.user.bot) return;
-  try {
-    const role = await findMemberRole(member.guild);
-    if (!role) {
-      console.warn(`GuildMemberAdd: Member role "${MEMBER_ROLE}" not found.`);
-    } else {
-      await member.roles.add(role, "Auto-assign Member role");
-      console.log(`Assigned Member role to ${member.user.tag}`);
-    }
-  } catch (err) {
-    console.warn(`Failed to assign Member role to ${member.user.tag}: ${err.message}`);
-  }
+  console.log(`Member joined: ${member.user.tag} — awaiting rules verification`);
   try {
     const sent = await sendWelcome(member);
     if (sent) console.log(`Welcome sent for ${member.user.tag} in #${WELCOME_CHANNEL}`);
@@ -1222,7 +1266,6 @@ client.once(Events.ClientReady, async (c) => {
     return;
   }
   console.log(`Guild: ${guild.name} (${guild.id})`);
-  await assignMemberRoleToHumans(guild).catch(() => {});
   await scanHighestTicketNumber(guild).catch((e) => console.warn("scan failed:", e.message));
   await syncTicketPrivacy(guild).catch((e) => console.warn("privacy sync failed:", e.message));
   await guild.commands
