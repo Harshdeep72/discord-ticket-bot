@@ -88,6 +88,7 @@ const client = new Client({
 });
 
 let highestTicketNumber = 0;
+let autoClaimCursor = 0;
 
 function resolveGuild() {
   if (GUILD_ID) return client.guilds.cache.get(GUILD_ID) ?? null;
@@ -401,6 +402,88 @@ function findOpenTicketForUser(guild, userId) {
     if (owner === userId) return channel;
   }
   return null;
+}
+
+async function pickAutoClaimAdmin(guild) {
+  let members;
+  try {
+    members = await guild.members.fetch();
+  } catch {
+    members = guild.members.cache;
+  }
+  const admins = [...members.values()]
+    .filter((m) => !m.user.bot && isAdmin(m))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (!admins.length) return null;
+  const load = new Map(admins.map((m) => [m.id, 0]));
+  for (const meta of ticketMetaCache.values()) {
+    if (meta.claimed && load.has(meta.claimed)) {
+      load.set(meta.claimed, load.get(meta.claimed) + 1);
+    }
+  }
+  const start = autoClaimCursor % admins.length;
+  autoClaimCursor++;
+  let best = null;
+  let bestScore = Infinity;
+  for (let i = 0; i < admins.length; i++) {
+    const member = admins[(start + i) % admins.length];
+    const score = load.get(member.id) * admins.length + i;
+    if (score < bestScore) {
+      bestScore = score;
+      best = member;
+    }
+  }
+  return best;
+}
+
+async function disableClaimButton(channel, channelId) {
+  const messages = await channel.messages.fetch({ limit: 20 }).catch(() => null);
+  if (!messages) return;
+  const target = messages.find(
+    (m) =>
+      m.author?.id === client.user.id &&
+      m.components?.some((row) =>
+        row.components?.some((c) => c.customId === `ticket_claim:${channelId}`)
+      )
+  );
+  if (!target) return;
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`ticket_claim:${channelId}`)
+      .setLabel("Claimed")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(true),
+    new ButtonBuilder()
+      .setCustomId(`ticket_close:${channelId}`)
+      .setLabel("Close")
+      .setStyle(ButtonStyle.Danger)
+  );
+  await target.edit({ components: [row] }).catch(() => {});
+}
+
+async function autoClaimOpenTickets(guild) {
+  const channels = [...guild.channels.cache.values()]
+    .filter(isTicketChannel)
+    .sort((a, b) =>
+      String(ticketMetaCache.get(a.id)?.num || "").localeCompare(
+        String(ticketMetaCache.get(b.id)?.num || "")
+      )
+    );
+  let claimedCount = 0;
+  for (const channel of channels) {
+    const meta = await ensureTicketMeta(guild, channel);
+    if (!meta || meta.claimed) continue;
+    const admin = await pickAutoClaimAdmin(guild);
+    if (!admin) continue;
+    meta.claimed = admin.id;
+    meta.claimedat = String(Math.floor(Date.now() / 1000));
+    await saveTicketMeta(guild, channel.id, meta);
+    await channel.send(`${admin} claimed this ticket.`).catch(() => {});
+    await disableClaimButton(channel, channel.id);
+    console.log(`Auto-claimed #${meta.num || ticketNumFromName(channel.name)} by ${admin.user.tag}`);
+    claimedCount++;
+  }
+  if (claimedCount) console.log(`Auto-claimed ${claimedCount} open ticket(s).`);
 }
 
 function unixTs(ms) {
@@ -887,6 +970,7 @@ async function createTicketFromModal(interaction, redditRaw) {
     reason: `Ticket #${numStr} opened by ${member.user.tag}`,
   });
 
+  const autoAdmin = await pickAutoClaimAdmin(guild).catch(() => null);
   await saveTicketMeta(guild, channel.id, {
     channel: channel.id,
     owner: member.id,
@@ -895,8 +979,8 @@ async function createTicketFromModal(interaction, redditRaw) {
     redditname: lookup.status === "ok" ? lookup.username : null,
     redditcreated: lookup.status === "ok" ? String(lookup.createdUtc) : null,
     redditkarma: lookup.status === "ok" ? String(lookup.totalKarma) : null,
-    claimed: null,
-    claimedat: null,
+    claimed: autoAdmin ? autoAdmin.id : null,
+    claimedat: autoAdmin ? String(Math.floor(Date.now() / 1000)) : null,
   });
 
   const displayName = lookup.status === "ok" ? lookup.username : parsed.username;
@@ -933,8 +1017,13 @@ async function createTicketFromModal(interaction, redditRaw) {
   }
   embed.setColor(0x3498db).setTimestamp();
 
+  const claimButton = new ButtonBuilder()
+    .setCustomId(`ticket_claim:${channel.id}`)
+    .setLabel(autoAdmin ? "Claimed" : "Claim")
+    .setStyle(autoAdmin ? ButtonStyle.Secondary : ButtonStyle.Success);
+  if (autoAdmin) claimButton.setDisabled(true);
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId(`ticket_claim:${channel.id}`).setLabel("Claim").setStyle(ButtonStyle.Success),
+    claimButton,
     new ButtonBuilder().setCustomId(`ticket_close:${channel.id}`).setLabel("Close").setStyle(ButtonStyle.Danger)
   );
 
@@ -943,6 +1032,10 @@ async function createTicketFromModal(interaction, redditRaw) {
     embeds: [embed],
     components: [row],
   });
+  if (autoAdmin) {
+    await channel.send(`${autoAdmin} claimed this ticket.`);
+    console.log(`Auto-claimed #${numStr} by ${autoAdmin.user.tag}`);
+  }
 
   return interaction.editReply({ content: `Ticket #${numStr} opened: <#${channel.id}>` });
 }
@@ -971,6 +1064,7 @@ async function claimTicket(interaction) {
   meta.claimedat = String(Math.floor(Date.now() / 1000));
   await saveTicketMeta(guild, channel.id, meta);
   if (channel.topic !== TICKET_TOPIC_TEXT) await channel.setTopic(TICKET_TOPIC_TEXT).catch(() => {});
+  await disableClaimButton(channel, channel.id);
   await channel.send(`${interaction.user} claimed this ticket.`);
   return interaction.reply({ content: "You claimed this ticket.", flags: MessageFlags.Ephemeral });
 }
@@ -1451,6 +1545,7 @@ client.once(Events.ClientReady, async (c) => {
   await loadTicketMeta(guild).catch((e) => console.warn("ticket metadata load failed:", e.message));
   await scanHighestTicketNumber(guild).catch((e) => console.warn("scan failed:", e.message));
   await syncTicketPrivacy(guild).catch((e) => console.warn("privacy sync failed:", e.message));
+  await autoClaimOpenTickets(guild).catch((e) => console.warn("auto-claim failed:", e.message));
   await guild.commands
     .set([
       { name: "stats", description: "Show ticket statistics" },
