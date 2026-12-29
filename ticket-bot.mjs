@@ -641,7 +641,7 @@ function parseRedditProfile(raw) {
     return null;
   }
   if (!/^(www\.|old\.|np\.|m\.)?reddit\.com$/i.test(u.hostname)) return null;
-  const m = u.pathname.match(/^\/(?:u|user)\/([A-Za-z0-9_-]{2,30})\/?$/i);
+  const m = u.pathname.match(/^\/(?:u|user)\/([A-Za-z0-9_-]{2,30})(?:\/s\/[A-Za-z0-9]+)?\/?$/i);
   if (!m) return null;
   const username = m[1];
   return { username, url: `https://www.reddit.com/user/${username}/` };
