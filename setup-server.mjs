@@ -162,7 +162,6 @@ const STRUCTURE = [
       { name: "general", publicChat: true },
       { name: "off-topic", publicChat: true },
       { name: "suggestions", publicChat: true },
-      { name: "proof", mediaOnly: true },
     ],
   },
   {

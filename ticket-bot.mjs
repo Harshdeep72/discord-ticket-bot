@@ -64,7 +64,7 @@ const TICKET_TOPIC_TEXT = "Private support ticket — only you and the admin tea
 const WELCOME_CHANNEL = "welcome";
 const STAT_CHANNEL_PREFIX = "Homies:";
 const MOD_LOG_CHANNEL = "mod-logs";
-const PROOF_CHANNEL = "proof";
+const PROOF_CHANNEL = "payment-proof";
 const RULES_CHANNEL = "rules";
 const ANNOUNCE_CHANNEL = "announcements";
 const MILESTONES = [10, 25, 50, 100];
@@ -165,7 +165,7 @@ function buildRulesEmbed() {
     .addFields(
       { name: "1. Respect everyone", value: "No harassment, hate speech, slurs, threats, or personal attacks. Disagree without going after the person." },
       { name: "2. No spam or unsolicited ads", value: "No mass mentions, DM advertising, invite links, or self-promotion outside designated channels." },
-      { name: "3. Use the right channel", value: "Keep chat in #general, off-topic in #off-topic, and ideas in #suggestions. #proof is media only — text-only posts are removed. Support and appeals go through a private ticket." },
+      { name: "3. Use the right channel", value: "Keep chat in #general, off-topic in #off-topic, and ideas in #suggestions. #payment-proof is media only — text-only posts are removed. Support and appeals go through a private ticket." },
       { name: "4. No scams or shady schemes", value: "No phishing, fake giveaways, pump-and-dump, or \"guaranteed profit\" offers. Don't pitch anything you can't back up." },
       { name: "5. Keep it legal and clean", value: "No NSFW content, pirated material, malware, or illegal activity." },
       { name: "6. Protect privacy", value: "Don't share anyone's personal information, and never post passwords, tokens, or account credentials." },
