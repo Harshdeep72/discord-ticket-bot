@@ -21,6 +21,7 @@ import {
   Partials,
   ChannelType,
   PermissionFlagsBits,
+  ApplicationCommandOptionType,
   EmbedBuilder,
   ActionRowBuilder,
   ButtonBuilder,
@@ -58,6 +59,10 @@ const SUPPORT_CATEGORY = "🎫 Support";
 const PANEL_CHANNEL = "create-ticket";
 const LOG_CHANNEL = "ticket-logs";
 const WELCOME_CHANNEL = "welcome";
+const MOD_LOG_CHANNEL = "mod-logs";
+const RULES_CHANNEL = "rules";
+const ANNOUNCE_CHANNEL = "announcements";
+const MILESTONES = [10, 25, 50, 100];
 const MEMBER_ROLE = "Member";
 const STAFF_ROLE_NAMES = ["Support Team", "Moderator"];
 const ADMIN_ROLE = "Admin";
@@ -69,7 +74,7 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
   ],
-  partials: [Partials.Channel],
+  partials: [Partials.Channel, Partials.Message],
 });
 
 let highestTicketNumber = 0;
@@ -83,13 +88,117 @@ function findLogChannel(guild) {
   return guild.channels.cache.find((c) => c.type === ChannelType.GuildText && c.name === LOG_CHANNEL) ?? null;
 }
 
+function findTextChannel(guild, name) {
+  const target = name.toLowerCase();
+  return (
+    guild.channels.cache.find(
+      (c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === target
+    ) ?? null
+  );
+}
+
 async function findWelcomeChannel(guild) {
-  const byName = (channels) =>
-    channels.find((c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === WELCOME_CHANNEL) ?? null;
-  const cached = byName(guild.channels.cache.values());
+  const cached = findTextChannel(guild, WELCOME_CHANNEL);
   if (cached) return cached;
   const fetched = await guild.channels.fetch().catch(() => null);
-  return fetched ? byName(fetched.values()) : null;
+  if (!fetched) return null;
+  return (
+    fetched.find(
+      (c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === WELCOME_CHANNEL
+    ) ?? null
+  );
+}
+
+function cut(value, max = 1024) {
+  const text = String(value ?? "");
+  if (!text) return "(empty)";
+  return text.length > max ? text.slice(0, max - 16) + "… (truncated)" : text;
+}
+
+async function sendModLog(guild, embed) {
+  const channel = findTextChannel(guild, MOD_LOG_CHANNEL);
+  if (!channel) return;
+  await channel.send({ embeds: [embed] }).catch((e) => console.warn("mod log send failed:", e.message));
+}
+
+const RULES_TITLE = "Server Rules";
+
+function buildRulesEmbed() {
+  const embed = new EmbedBuilder()
+    .setTitle(RULES_TITLE)
+    .setDescription("Welcome to **Sidehustle Hub**. Follow these rules to keep the server clean and useful for everyone.")
+    .setColor(0x3498db)
+    .addFields(
+      { name: "1. Respect everyone", value: "No harassment, hate speech, slurs, threats, or personal attacks. Disagree without going after the person." },
+      { name: "2. No spam or unsolicited ads", value: "No mass mentions, DM advertising, invite links, or self-promotion outside designated channels." },
+      { name: "3. Use the right channel", value: "Keep chat in #general, off-topic in #off-topic, and ideas in #suggestions. Support and appeals go through a private ticket." },
+      { name: "4. No scams or shady schemes", value: "No phishing, fake giveaways, pump-and-dump, or \"guaranteed profit\" offers. Don't pitch anything you can't back up." },
+      { name: "5. Keep it legal and clean", value: "No NSFW content, pirated material, malware, or illegal activity." },
+      { name: "6. Protect privacy", value: "Don't share anyone's personal information, and never post passwords, tokens, or account credentials." },
+      { name: "7. Follow Discord's rules", value: "Discord Terms of Service and Community Guidelines apply everywhere on this server." },
+      { name: "8. Tickets", value: "Open a private ticket from #create-ticket for support. A valid Reddit profile link is required to open one." },
+      { name: "Enforcement", value: "Breaking a rule can result in a warning, mute, kick, or ban. Staff decisions are final — open a ticket if you need clarification." }
+    )
+    .setFooter({ text: "Sidehustle Hub" })
+    .setTimestamp();
+  return embed;
+}
+
+async function ensureRules(guild) {
+  const channel = findTextChannel(guild, RULES_CHANNEL);
+  if (!channel) {
+    console.warn(`Rules channel #${RULES_CHANNEL} not found.`);
+    return;
+  }
+  const recent = await channel.messages.fetch({ limit: 50 }).catch(() => null);
+  const existing = recent?.find(
+    (m) => m.author.id === client.user.id && m.embeds.some((e) => e.title === RULES_TITLE)
+  );
+  const payload = { embeds: [buildRulesEmbed()] };
+  if (existing) {
+    await existing.edit(payload).catch((e) => console.warn("rules edit failed:", e.message));
+    console.log("Rules refreshed.");
+    return;
+  }
+  await channel.send(payload);
+  console.log("Rules posted.");
+}
+
+const announcedMilestones = new Set();
+
+function milestoneKey(count) {
+  return `Milestone: ${count} members`;
+}
+
+async function loadAnnouncedMilestones(guild) {
+  const channel = findTextChannel(guild, ANNOUNCE_CHANNEL);
+  if (!channel) return;
+  const messages = await channel.messages.fetch({ limit: 100 }).catch(() => null);
+  if (!messages) return;
+  for (const m of messages.values()) {
+    for (const e of m.embeds || []) {
+      const footer = e.footer?.text || "";
+      if (footer.startsWith("Milestone: ")) announcedMilestones.add(footer);
+    }
+  }
+}
+
+async function checkMemberMilestone(guild) {
+  const count = guild.members.cache.filter((m) => !m.user.bot).size;
+  if (!MILESTONES.includes(count)) return;
+  const key = milestoneKey(count);
+  if (announcedMilestones.has(key)) return;
+  const channel = findTextChannel(guild, ANNOUNCE_CHANNEL);
+  if (!channel) return;
+  announcedMilestones.add(key);
+  const embed = new EmbedBuilder()
+    .setTitle(`${count} Members Milestone`)
+    .setDescription(`Sidehustle Hub just reached **${count} members**. Thanks to everyone who joined and keeps the place alive.`)
+    .setColor(0xf1c40f)
+    .setFooter({ text: key })
+    .setTimestamp();
+  await channel.send({ embeds: [embed] }).catch((e) => console.warn("milestone send failed:", e.message));
+  console.log(`Milestone announced: ${count} members`);
 }
 
 function isAdmin(member) {
@@ -830,12 +939,55 @@ async function handleStats(interaction) {
   return interaction.editReply({ embeds: [embed] });
 }
 
+// --- /userinfo --------------------------------------------------------------
+
+async function handleUserInfo(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({ content: "Staff only.", flags: MessageFlags.Ephemeral });
+  }
+  const user = interaction.options.getUser("user") ?? interaction.user;
+  const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+  if (!member) {
+    return interaction.reply({ content: "That user is not in this server.", flags: MessageFlags.Ephemeral });
+  }
+  const roles = member.roles.cache
+    .filter((r) => r.id !== interaction.guild.id)
+    .sort((a, b) => b.position - a.position)
+    .map((r) => `<@&${r.id}>`);
+  const accountSec = Math.floor(member.user.createdTimestamp / 1000);
+  const joinedSec = member.joinedTimestamp ? Math.floor(member.joinedTimestamp / 1000) : null;
+  const fields = [
+    { name: "User", value: `${member.user} (${member.user.tag})`, inline: true },
+    { name: "ID", value: member.id, inline: true },
+    { name: "Bot", value: member.user.bot ? "Yes" : "No", inline: true },
+    { name: "Account created", value: `<t:${accountSec}:F> (<t:${accountSec}:R>)`, inline: false },
+    {
+      name: "Joined server",
+      value: joinedSec ? `<t:${joinedSec}:F> (<t:${joinedSec}:R>)` : "Unknown",
+      inline: false,
+    },
+    { name: "Top role", value: roles[0] ?? "None", inline: true },
+    { name: "Roles", value: cut(roles.join(" ") || "None"), inline: false },
+  ];
+  if (member.nickname) fields.splice(1, 0, { name: "Nickname", value: member.nickname, inline: true });
+  const embed = new EmbedBuilder()
+    .setTitle(`User Info — ${member.user.username}`)
+    .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
+    .setColor(member.displayColor || 0x3498db)
+    .addFields(fields)
+    .setTimestamp();
+  return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+}
+
 // --- Events -----------------------------------------------------------------
 
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
     if (interaction.isChatInputCommand() && interaction.commandName === "stats") {
       return await handleStats(interaction);
+    }
+    if (interaction.isChatInputCommand() && interaction.commandName === "userinfo") {
+      return await handleUserInfo(interaction);
     }
     if (interaction.isModalSubmit() && interaction.customId === "ticket_modal") {
       const redditLink = interaction.fields.getTextInputValue("reddit_link");
@@ -878,6 +1030,128 @@ client.on(Events.GuildMemberAdd, async (member) => {
   } catch (err) {
     console.warn(`Failed to send welcome for ${member.user.tag}: ${err.message}`);
   }
+  try {
+    await checkMemberMilestone(member.guild);
+  } catch (err) {
+    console.warn(`Milestone check failed: ${err.message}`);
+  }
+});
+
+client.on(Events.GuildMemberAdd, async (member) => {
+  if (member.user.bot) return;
+  const accountAge = Date.now() - member.user.createdTimestamp;
+  const embed = new EmbedBuilder()
+    .setTitle("Member Joined")
+    .setColor(0x2ecc71)
+    .addFields(
+      { name: "Member", value: `${member} (${member.user.tag})`, inline: true },
+      { name: "User ID", value: member.id, inline: true },
+      {
+        name: "Account created",
+        value: `${unixTs(member.user.createdTimestamp)}${accountAge < 7 * 86400000 ? " (new account)" : ""}`,
+        inline: true,
+      },
+      { name: "Member count", value: String(member.guild.memberCount), inline: true }
+    )
+    .setTimestamp();
+  await sendModLog(member.guild, embed);
+});
+
+client.on(Events.GuildMemberRemove, async (member) => {
+  if (member.user.bot) return;
+  const roles = member.roles?.cache
+    ? member.roles.cache.filter((r) => r.id !== member.guild.id).map((r) => `<@&${r.id}>`).join(" ")
+    : "";
+  const embed = new EmbedBuilder()
+    .setTitle("Member Left")
+    .setColor(0xe74c3c)
+    .addFields(
+      { name: "Member", value: `${member.user.tag} (${member.id})`, inline: true },
+      {
+        name: "Joined",
+        value: member.joinedTimestamp ? unixTs(member.joinedTimestamp) : "Unknown",
+        inline: true,
+      },
+      { name: "Roles", value: cut(roles || "None"), inline: false }
+    )
+    .setTimestamp();
+  await sendModLog(member.guild, embed);
+});
+
+client.on(Events.GuildMemberUpdate, async (oldMember, newMember) => {
+  const added = newMember.roles.cache.filter(
+    (r) => r.id !== newMember.guild.id && !oldMember.roles.cache.has(r.id)
+  );
+  const removed = oldMember.roles.cache.filter(
+    (r) => r.id !== newMember.guild.id && !newMember.roles.cache.has(r.id)
+  );
+  const nicknameChanged = oldMember.nickname !== newMember.nickname;
+  if (!added.size && !removed.size && !nicknameChanged) return;
+  const fields = [
+    { name: "Member", value: `${newMember} (${newMember.user.tag})`, inline: true },
+    { name: "User ID", value: newMember.id, inline: true },
+  ];
+  if (added.size) fields.push({ name: "Roles added", value: cut(added.map((r) => `<@&${r.id}>`).join(" ")), inline: false });
+  if (removed.size) fields.push({ name: "Roles removed", value: cut(removed.map((r) => `<@&${r.id}>`).join(" ")), inline: false });
+  if (nicknameChanged) {
+    fields.push({
+      name: "Nickname",
+      value: cut(`${oldMember.nickname ?? oldMember.user.username} -> ${newMember.nickname ?? newMember.user.username}`),
+      inline: false,
+    });
+  }
+  const embed = new EmbedBuilder().setTitle("Member Updated").setColor(0x3498db).addFields(fields).setTimestamp();
+  await sendModLog(newMember.guild, embed);
+});
+
+client.on(Events.MessageDelete, async (message) => {
+  if (!message.guild) return;
+  if (message.channel?.name?.toLowerCase() === MOD_LOG_CHANNEL) return;
+  if (message.author?.bot) return;
+  const author = message.author
+    ? `${message.author} (${message.author.tag ?? message.author.id})`
+    : "Unknown";
+  const fields = [
+    { name: "Author", value: cut(author, 256), inline: true },
+    { name: "Channel", value: message.channel ? `<#${message.channel.id}>` : "Unknown", inline: true },
+    {
+      name: "Content",
+      value: cut(message.content || (message.partial ? "(uncached message)" : "(no text content)")),
+      inline: false,
+    },
+  ];
+  if (message.attachments?.size) {
+    fields.push({ name: "Attachments", value: String(message.attachments.size), inline: true });
+  }
+  const embed = new EmbedBuilder().setTitle("Message Deleted").setColor(0xe74c3c).addFields(fields).setTimestamp();
+  await sendModLog(message.guild, embed);
+});
+
+client.on(Events.MessageUpdate, async (oldMessage, newMessage) => {
+  if (!newMessage.guild) return;
+  if (newMessage.channel?.name?.toLowerCase() === MOD_LOG_CHANNEL) return;
+  if (newMessage.author?.bot) return;
+  const before = oldMessage.content ?? null;
+  const after = newMessage.content ?? null;
+  if (before == null && after == null) return;
+  if (before === after) return;
+  const author = newMessage.author
+    ? `${newMessage.author} (${newMessage.author.tag ?? newMessage.author.id})`
+    : "Unknown";
+  const channelText = newMessage.channel
+    ? `<#${newMessage.channel.id}> · [jump](https://discord.com/channels/${newMessage.guild.id}/${newMessage.channel.id}/${newMessage.id})`
+    : "Unknown";
+  const embed = new EmbedBuilder()
+    .setTitle("Message Edited")
+    .setColor(0xf39c12)
+    .addFields(
+      { name: "Author", value: cut(author, 256), inline: true },
+      { name: "Channel", value: cut(channelText, 256), inline: true },
+      { name: "Before", value: cut(before ?? "(unknown — message not cached)"), inline: false },
+      { name: "After", value: cut(after ?? "(empty)"), inline: false }
+    )
+    .setTimestamp();
+  await sendModLog(newMessage.guild, embed);
 });
 
 client.once(Events.ClientReady, async (c) => {
@@ -892,10 +1166,28 @@ client.once(Events.ClientReady, async (c) => {
   await scanHighestTicketNumber(guild).catch((e) => console.warn("scan failed:", e.message));
   await syncTicketPrivacy(guild).catch((e) => console.warn("privacy sync failed:", e.message));
   await guild.commands
-    .set([{ name: "stats", description: "Show ticket statistics" }])
-    .then(() => console.log("Slash command /stats registered."))
+    .set([
+      { name: "stats", description: "Show ticket statistics" },
+      {
+        name: "userinfo",
+        description: "Show info about a server member (staff only)",
+        options: [
+          {
+            type: ApplicationCommandOptionType.User,
+            name: "user",
+            description: "Member to inspect",
+            required: false,
+          },
+        ],
+      },
+    ])
+    .then(() => console.log("Slash commands /stats and /userinfo registered."))
     .catch((e) => console.warn("command register failed:", e.message));
   await ensurePanel(guild).catch((e) => console.warn("panel error:", e.message));
+  await ensureRules(guild).catch((e) => console.warn("rules error:", e.message));
+  await loadAnnouncedMilestones(guild).catch((e) => console.warn("milestone load error:", e.message));
+  const modLogChannel = findTextChannel(guild, MOD_LOG_CHANNEL);
+  console.log(modLogChannel ? `Mod log channel: #${modLogChannel.name} (${modLogChannel.id})` : `Mod log channel #${MOD_LOG_CHANNEL} not found.`);
   const welcomeChannel = await findWelcomeChannel(guild).catch(() => null);
   console.log(welcomeChannel ? `Welcome channel: #${welcomeChannel.name} (${welcomeChannel.id})` : `Welcome channel #${WELCOME_CHANNEL} not found.`);
   console.log(`Reddit cookie sessions: ${process.env.REDDIT_SESSIONS ? "configured" : "not set"}`);

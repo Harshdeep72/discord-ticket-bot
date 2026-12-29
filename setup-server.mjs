@@ -142,6 +142,7 @@ const STRUCTURE = [
     channels: [
       { name: "staff-chat" },
       { name: "staff-commands" },
+      { name: "mod-logs", adminOnly: true },
     ],
   },
 ];
@@ -158,6 +159,10 @@ function guildOverwrites(roleByName, everyoneId) {
     if (spec.adminOnly) {
       const admin = roleByName["Admin"];
       const ows = [ow(everyoneId, 0n, B.view)];
+      for (const staffName of ["Support Team", "Moderator"]) {
+        const r = roleByName[staffName];
+        if (r) ows.push(ow(r.id, 0n, B.view));
+      }
       if (admin) {
         ows.push(ow(admin.id, bits(B.view, B.send, B.read, B.attach, B.embed, B.addReact, B.manageMsg), 0n));
       }
