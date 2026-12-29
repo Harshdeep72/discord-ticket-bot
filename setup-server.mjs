@@ -129,6 +129,7 @@ const STRUCTURE = [
       { name: "welcome", locked: true },
       { name: "rules", locked: true },
       { name: "announcements", locked: true },
+      { name: "task", adminWrite: true },
     ],
   },
   {
@@ -196,6 +197,14 @@ function guildOverwrites(roleByName, everyoneId) {
         ow(everyoneId, bits(B.view, B.read), bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone)),
         ow(roleId("Member"), bits(B.view, B.read), bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone)),
         ow(roleId("Moderator"), bits(B.send, B.addReact, B.embed, B.attach), 0n),
+      ];
+    }
+    if (spec.adminWrite) {
+      const readOnly = bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone);
+      return [
+        ow(everyoneId, bits(B.view, B.read), readOnly),
+        ow(roleId("Member"), bits(B.view, B.read), readOnly),
+        ow(roleId("Admin"), bits(B.view, B.read, B.send, B.attach, B.embed, B.addReact), 0n),
       ];
     }
     if (spec.ticketPanel) {
