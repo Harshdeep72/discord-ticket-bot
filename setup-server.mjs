@@ -108,7 +108,7 @@ const ROLES = [
     mentionable: true,
   },
   { name: "Support Team", color: 0x3498db, permissions: mask(STAFF_GUILD_PERMS), hoist: true, mentionable: true },
-  { name: "Member", color: 0x95a5a6, permissions: mask(MEMBER_ALLOW), hoist: false, mentionable: false },
+  { name: "Member", color: 0x95a5a6, permissions: "0", hoist: false, mentionable: false },
 ];
 
 // type 0 = text channel
@@ -173,19 +173,28 @@ function guildOverwrites(roleByName, everyoneId) {
     if (spec.locked) {
       return [
         ow(everyoneId, bits(B.view, B.read), bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone)),
+        ow(roleId("Member"), bits(B.view, B.read), bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone)),
         ow(roleId("Moderator"), bits(B.send, B.addReact, B.embed, B.attach), 0n),
       ];
     }
     if (spec.ticketPanel) {
       return [
-        ow(everyoneId, bits(B.view, B.read), bits(B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone)),
+        ow(everyoneId, 0n, B.view),
+        ow(
+          roleId("Member"),
+          bits(B.view, B.read),
+          bits(
+            B.send, B.addReact, B.embed, B.attach, B.tts, B.mentionEveryone,
+            B.createInvite, B.createPublicThreads, B.createPrivateThreads, B.sendVoiceMessages
+          )
+        ),
         ow(roleId("Support Team"), bits(B.send, B.addReact, B.embed, B.attach, B.read), 0n),
         ow(roleId("Moderator"), bits(B.send, B.addReact, B.embed, B.attach, B.read), 0n),
       ];
     }
     if (spec.publicChat) {
       return [
-        ow(everyoneId, MEMBER_ALLOW, MEMBER_DENY),
+        ow(everyoneId, 0n, B.view),
         ow(roleId("Member"), MEMBER_ALLOW, MEMBER_DENY),
       ];
     }

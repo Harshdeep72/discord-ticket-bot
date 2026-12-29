@@ -368,15 +368,33 @@ function buildTicketModal(prefill = "") {
     .addComponents(new ActionRowBuilder().addComponents(input));
 }
 
+async function findMemberRole(guild) {
+  return (
+    guild.roles.cache.find((r) => r.name === MEMBER_ROLE) ??
+    (await guild.roles.fetch().then((rs) => rs.find((r) => r.name === MEMBER_ROLE)).catch(() => null))
+  );
+}
+
 async function assignMemberRoleToHumans(guild) {
-  const role = guild.roles.cache.find((r) => r.name === MEMBER_ROLE);
-  if (!role) return;
+  const role = await findMemberRole(guild);
+  if (!role) {
+    console.warn(`Member role "${MEMBER_ROLE}" not found.`);
+    return;
+  }
   const members = await guild.members.fetch().catch(() => null);
   if (!members) return;
+  let added = 0;
+  let failed = 0;
   for (const member of members.values()) {
     if (member.user.bot || member.roles.cache.has(role.id)) continue;
-    await member.roles.add(role, "Auto-assign Member role").catch(() => {});
+    try {
+      await member.roles.add(role, "Auto-assign Member role");
+      added++;
+    } catch {
+      failed++;
+    }
   }
+  console.log(`Member role sync: ${added} added, ${failed} failed`);
 }
 
 async function buildTranscript(channel) {
@@ -764,8 +782,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
 client.on(Events.GuildMemberAdd, async (member) => {
   if (member.user.bot) return;
-  const role = member.guild.roles.cache.find((r) => r.name === MEMBER_ROLE);
-  if (role) await member.roles.add(role, "Auto-assign Member role").catch(() => {});
+  try {
+    const role = await findMemberRole(member.guild);
+    if (!role) {
+      console.warn(`GuildMemberAdd: Member role "${MEMBER_ROLE}" not found.`);
+      return;
+    }
+    await member.roles.add(role, "Auto-assign Member role");
+    console.log(`Assigned Member role to ${member.user.tag}`);
+  } catch (err) {
+    console.warn(`Failed to assign Member role to ${member.user.tag}: ${err.message}`);
+  }
 });
 
 client.once(Events.ClientReady, async (c) => {
