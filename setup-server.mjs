@@ -106,7 +106,7 @@ const STAFF_CHANNEL_ALLOW = bits(
 );
 
 const ROLES = [
-  { name: "Admin", color: 0xf1c40f, permissions: mask(bits(B.admin)), hoist: true, mentionable: false },
+  { name: "Admin", color: 0xe74c3c, permissions: mask(bits(B.admin)), hoist: true, mentionable: false },
   {
     name: "Moderator",
     color: 0xe74c3c,
