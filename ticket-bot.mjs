@@ -60,6 +60,7 @@ const PANEL_CHANNEL = "create-ticket";
 const LOG_CHANNEL = "ticket-logs";
 const WELCOME_CHANNEL = "welcome";
 const MOD_LOG_CHANNEL = "mod-logs";
+const PROOF_CHANNEL = "proof";
 const RULES_CHANNEL = "rules";
 const ANNOUNCE_CHANNEL = "announcements";
 const MILESTONES = [10, 25, 50, 100];
@@ -140,7 +141,7 @@ function buildRulesEmbed() {
     .addFields(
       { name: "1. Respect everyone", value: "No harassment, hate speech, slurs, threats, or personal attacks. Disagree without going after the person." },
       { name: "2. No spam or unsolicited ads", value: "No mass mentions, DM advertising, invite links, or self-promotion outside designated channels." },
-      { name: "3. Use the right channel", value: "Keep chat in #general, off-topic in #off-topic, and ideas in #suggestions. Support and appeals go through a private ticket." },
+      { name: "3. Use the right channel", value: "Keep chat in #general, off-topic in #off-topic, and ideas in #suggestions. #proof is media only — text-only posts are removed. Support and appeals go through a private ticket." },
       { name: "4. No scams or shady schemes", value: "No phishing, fake giveaways, pump-and-dump, or \"guaranteed profit\" offers. Don't pitch anything you can't back up." },
       { name: "5. Keep it legal and clean", value: "No NSFW content, pirated material, malware, or illegal activity." },
       { name: "6. Protect privacy", value: "Don't share anyone's personal information, and never post passwords, tokens, or account credentials." },
@@ -1206,6 +1207,23 @@ client.on(Events.GuildMemberUpdate, async (oldMember, newMember) => {
   }
   const embed = new EmbedBuilder().setTitle("Member Updated").setColor(0x3498db).addFields(fields).setTimestamp();
   await sendModLog(newMember.guild, embed);
+});
+
+client.on(Events.MessageCreate, async (message) => {
+  if (!message.guild || message.author?.bot) return;
+  if (message.channel?.name?.toLowerCase() !== PROOF_CHANNEL) return;
+  const member = message.member ?? (await message.guild.members.fetch(message.author.id).catch(() => null));
+  if (isAdmin(member)) return;
+  const hasMedia = message.attachments.size > 0 || message.stickers.size > 0;
+  if (hasMedia) return;
+  await message.delete().catch(() => {});
+  const notice = await message.channel
+    .send({
+      content: `${message.author}, \`#${PROOF_CHANNEL}\` is media only — text-only messages are removed.`,
+      allowedMentions: { parse: [], users: [message.author.id] },
+    })
+    .catch(() => null);
+  if (notice) setTimeout(() => notice.delete().catch(() => {}), 5000);
 });
 
 client.on(Events.MessageDelete, async (message) => {

@@ -88,6 +88,13 @@ const MEMBER_DENY = bits(
   B.manageThreads, B.createPublicThreads, B.createPrivateThreads, B.extStickers,
   B.sendInThreads, B.useActivities, B.sendVoiceMessages
 );
+const MEDIA_ALLOW = bits(B.view, B.send, B.read, B.attach, B.embed);
+const MEDIA_DENY = bits(
+  B.createInvite, B.manageChannels, B.addReact, B.tts, B.manageMsg,
+  B.mentionEveryone, B.extEmoji, B.manageRoles, B.manageWebhooks,
+  B.manageThreads, B.createPublicThreads, B.createPrivateThreads, B.extStickers,
+  B.sendInThreads, B.useActivities, B.sendVoiceMessages
+);
 
 const STAFF_GUILD_PERMS = bits(
   B.view, B.send, B.read, B.attach, B.embed, B.addReact, B.manageMsg,
@@ -137,6 +144,7 @@ const STRUCTURE = [
       { name: "general", publicChat: true },
       { name: "off-topic", publicChat: true },
       { name: "suggestions", publicChat: true },
+      { name: "proof", mediaOnly: true },
     ],
   },
   {
@@ -204,6 +212,12 @@ function guildOverwrites(roleByName, everyoneId) {
       return [
         ow(everyoneId, 0n, B.view),
         ow(roleId("Member"), MEMBER_ALLOW, MEMBER_DENY),
+      ];
+    }
+    if (spec.mediaOnly) {
+      return [
+        ow(everyoneId, 0n, B.view),
+        ow(roleId("Member"), MEDIA_ALLOW, MEDIA_DENY),
       ];
     }
     return undefined;
