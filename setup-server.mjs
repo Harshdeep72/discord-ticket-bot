@@ -115,8 +115,8 @@ const ROLES = [
     mentionable: true,
   },
   { name: "Support Team", color: 0x3498db, permissions: mask(STAFF_GUILD_PERMS), hoist: true, mentionable: true },
-  { name: "Member", color: 0x95a5a6, permissions: "0", hoist: false, mentionable: false },
-  { name: "Verified", color: 0x2ecc71, permissions: "0", hoist: false, mentionable: true },
+  { name: "Member", color: 0x000000, permissions: "0", hoist: false, mentionable: false },
+  { name: "Verified", color: 0x000000, permissions: "0", hoist: false, mentionable: true },
   { name: "1k karma", color: 0xcd7f32, permissions: "0", hoist: false, mentionable: false },
   { name: "5k karma", color: 0xc0c0c0, permissions: "0", hoist: false, mentionable: false },
   { name: "10k karma", color: 0xffd700, permissions: "0", hoist: false, mentionable: false },
@@ -326,6 +326,22 @@ async function main() {
       console.log(`  role created: ${role.name}`);
     }
     await sleep(250);
+  }
+
+  // Ensure karma roles sit above the neutral Member/Verified roles so their
+  // colours show on member names instead of being hidden by a higher role.
+  const desiredOrder = ["Member", "Verified", "1k karma", "5k karma", "10k karma"];
+  const basePosition = roleByName["Member"]?.position ?? 1;
+  const rolePositions = desiredOrder
+    .map((name, index) => roleByName[name] && { id: roleByName[name].id, position: basePosition + index })
+    .filter(Boolean);
+  if (rolePositions.length) {
+    try {
+      await api(`/guilds/${guild.id}/roles`, { method: "PATCH", body: rolePositions });
+      console.log("  role order updated: karma roles above Member/Verified");
+    } catch (err) {
+      console.warn(`  role order update skipped: ${err.message}`);
+    }
   }
 
   // Lock @everyone at guild level: channels grant exactly what members may do.
