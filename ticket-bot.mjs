@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// ticket-bot.mjs — button-based support ticket system.
-// Open ticket -> private channel (owner + staff) -> claim / close transfer with transcript log.
+// ticket-bot.mjs — private support tickets with Reddit vetting, sequential IDs, and /stats.
+// Open ticket -> modal (Reddit profile link) -> Reddit lookup -> private channel visible ONLY
+// to the ticket owner + Admin role + bot. Claim / close -> transcript log (#ticket-logs, admin only).
 //
 // Run: node ticket-bot.mjs   (reads DISCORD_TOKEN from .env)
-// Bot needs: Administrator or (Manage Channels, Manage Roles, View Channels, Send Messages,
-//            Read Message History, Embed Links, Attach Files, Manage Messages).
+// Slash commands registered on startup: /stats
 
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
@@ -56,6 +56,7 @@ const PANEL_CHANNEL = "create-ticket";
 const LOG_CHANNEL = "ticket-logs";
 const MEMBER_ROLE = "Member";
 const STAFF_ROLE_NAMES = ["Support Team", "Moderator"];
+const ADMIN_ROLE = "Admin";
 
 const client = new Client({
   intents: [
@@ -67,18 +68,26 @@ const client = new Client({
   partials: [Partials.Channel],
 });
 
+let highestTicketNumber = 0;
+
 function resolveGuild() {
   if (GUILD_ID) return client.guilds.cache.get(GUILD_ID) ?? null;
   return client.guilds.cache.first() ?? null;
 }
 
-function staffRoles(guild) {
-  return guild.roles.cache.filter((r) => STAFF_ROLE_NAMES.includes(r.name));
+function findLogChannel(guild) {
+  return guild.channels.cache.find((c) => c.type === ChannelType.GuildText && c.name === LOG_CHANNEL) ?? null;
+}
+
+function isAdmin(member) {
+  if (!member || !("roles" in member)) return false;
+  if (member.permissions?.has(Administrator)) return true;
+  return member.roles.cache.some((r) => r.name === ADMIN_ROLE);
 }
 
 function isStaff(member) {
   if (!member || !("roles" in member)) return false;
-  if (member.permissions?.has(Administrator)) return true;
+  if (isAdmin(member)) return true;
   return member.roles.cache.some((r) => STAFF_ROLE_NAMES.includes(r.name));
 }
 
@@ -86,38 +95,204 @@ function sanitizeName(name) {
   return name.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 80) || "user";
 }
 
-function buildPanelMessage() {
-  const embed = new EmbedBuilder()
-    .setTitle("🎫 Support Tickets")
-    .setDescription(
-      "Need help from the support team?\n\n" +
-        "Click **Open Ticket** below to create a private channel with staff.\n" +
-        "Please describe your issue clearly once the ticket opens."
-    )
-    .setColor(0x3498db);
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId("ticket_open")
-      .setLabel("Open Ticket")
-      .setEmoji("🎫")
-      .setStyle(ButtonStyle.Primary)
-  );
-  return { embeds: [embed], components: [row] };
+function topicGet(topic, key) {
+  const hit = (topic || "").split(";").find((p) => p.startsWith(`${key}:`));
+  return hit ? hit.slice(key.length + 1) : null;
 }
 
-function buildTicketModal(prefill = "") {
-  const input = new TextInputBuilder()
-    .setCustomId("reddit_link")
-    .setLabel("Reddit profile link")
-    .setPlaceholder("https://www.reddit.com/user/your-username/")
-    .setStyle(TextInputStyle.Short)
-    .setRequired(true)
-    .setMaxLength(200);
-  if (prefill) input.setValue(prefill);
-  return new ModalBuilder()
-    .setCustomId("ticket_modal")
-    .setTitle("Open Support Ticket")
-    .addComponents(new ActionRowBuilder().addComponents(input));
+function topicSet(topic, key, value) {
+  const parts = (topic || "").split(";").filter((p) => p && !p.startsWith(`${key}:`));
+  parts.push(`${key}:${value}`);
+  return parts.join(";");
+}
+
+function unixTs(ms) {
+  return `<t:${Math.floor(ms / 1000)}:f>`;
+}
+
+function formatAge(createdUtcSeconds) {
+  const days = Math.max(0, Math.floor((Date.now() / 1000 - createdUtcSeconds) / 86400));
+  const years = Math.floor(days / 365);
+  const months = Math.floor((days % 365) / 30);
+  if (years > 0) return `${years}y ${months}m`;
+  if (months > 0) return `${months}mo ${days % 30}d`;
+  return `${days}d`;
+}
+
+function formatDuration(ms) {
+  if (ms == null) return "—";
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${sec % 60}s`;
+  const hours = Math.floor(min / 60);
+  if (hours < 24) return `${hours}h ${min % 60}m`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ${hours % 24}h`;
+}
+
+// --- Ticket pool / numbering ------------------------------------------------
+
+function ticketOverwrites(guild, ownerId) {
+  const adminRole = guild.roles.cache.find((r) => r.name === ADMIN_ROLE);
+  const me = guild.members.me;
+  const ows = [
+    { id: guild.id, deny: [ViewChannel] },
+    {
+      id: ownerId,
+      allow: [ViewChannel, SendMessages, ReadMessageHistory],
+      deny: [AttachFiles, EmbedLinks, AddReactions, CreatePublicThreads, SendVoiceMessages],
+    },
+    {
+      id: me.id,
+      allow: [
+        ViewChannel, SendMessages, ReadMessageHistory, ManageChannels,
+        EmbedLinks, AttachFiles, AddReactions, ManageMessages,
+      ],
+    },
+  ];
+  if (adminRole) {
+    ows.push({
+      id: adminRole.id,
+      allow: [
+        ViewChannel, SendMessages, ReadMessageHistory, AttachFiles,
+        EmbedLinks, AddReactions, ManageMessages, CreatePublicThreads,
+      ],
+    });
+  }
+  return ows;
+}
+
+async function syncTicketPrivacy(guild) {
+  for (const ch of guild.channels.cache.values()) {
+    if (ch.type !== ChannelType.GuildText) continue;
+    const ownerId = topicGet(ch.topic, "ticket-owner");
+    if (!ownerId) continue;
+    await ch.edit({ permissionOverwrites: ticketOverwrites(guild, ownerId) }).catch((e) =>
+      console.warn(`privacy sync failed for #${ch.name}: ${e.message}`)
+    );
+  }
+}
+
+async function scanHighestTicketNumber(guild) {
+  let max = 0;
+  for (const ch of guild.channels.cache.values()) {
+    const num = topicGet(ch.topic, "ticket-num");
+    if (num && /^\d+$/.test(num)) max = Math.max(max, Number(num));
+  }
+  const logChannel = findLogChannel(guild);
+  if (logChannel) {
+    let before;
+    for (let page = 0; page < 10; page++) {
+      const batch = await logChannel.messages
+        .fetch({ limit: 100, ...(before ? { before } : {}) })
+        .catch(() => null);
+      if (!batch || batch.size === 0) break;
+      for (const m of batch.values()) {
+        for (const e of m.embeds || []) {
+          if (e.title !== "Ticket Closed") continue;
+          const v = e.fields?.find((f) => f.name === "Ticket")?.value || "";
+          const mm = v.match(/#(\d+)/);
+          if (mm) max = Math.max(max, Number(mm[1]));
+        }
+      }
+      before = batch.last().id;
+      if (batch.size < 100) break;
+    }
+  }
+  highestTicketNumber = Math.max(highestTicketNumber, max);
+  console.log(`Next ticket number: #${String(highestTicketNumber + 1).padStart(4, "0")}`);
+}
+
+// --- Reddit lookup ----------------------------------------------------------
+
+const REDDIT_UA = "web:discord-ticket-bot:v1.0 (support ticket vetting)";
+const REDDIT_ENDPOINTS = [
+  (u) => `https://www.reddit.com/user/${encodeURIComponent(u)}/about.json?raw_json=1`,
+  (u) => `https://old.reddit.com/user/${encodeURIComponent(u)}/about.json?raw_json=1`,
+  (u) => `https://api.reddit.com/user/${encodeURIComponent(u)}/about?raw_json=1`,
+];
+
+let redditToken = null;
+let redditTokenExp = 0;
+
+async function getRedditToken() {
+  const id = process.env.REDDIT_CLIENT_ID;
+  const secret = process.env.REDDIT_CLIENT_SECRET;
+  if (!id || !secret) return null;
+  if (redditToken && Date.now() < redditTokenExp - 60000) return redditToken;
+  const res = await fetch("https://www.reddit.com/api/v1/access_token", {
+    method: "POST",
+    headers: {
+      Authorization: "Basic " + Buffer.from(`${id}:${secret}`).toString("base64"),
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": REDDIT_UA,
+    },
+    body: "grant_type=client_credentials",
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!res.ok) throw new Error(`token http ${res.status}`);
+  const data = await res.json();
+  redditToken = data.access_token;
+  redditTokenExp = Date.now() + (Number(data.expires_in) || 3600) * 1000;
+  return redditToken;
+}
+
+function parseRedditAbout(json) {
+  const d = json?.data;
+  if (!d || d.is_suspended === true || !d.name) {
+    return { status: "missing", reason: "suspended or missing" };
+  }
+  const createdUtc = Number(d.created_utc);
+  const linkKarma = Number(d.link_karma ?? 0);
+  const commentKarma = Number(d.comment_karma ?? 0);
+  return {
+    status: "ok",
+    username: d.name,
+    createdUtc,
+    linkKarma,
+    commentKarma,
+    totalKarma: Number(d.total_karma ?? linkKarma + commentKarma),
+  };
+}
+
+async function lookupReddit(username) {
+  const headers = { "User-Agent": REDDIT_UA, Accept: "application/json" };
+  let lastReason = "unknown";
+
+  // Preferred: OAuth app-only token (works from cloud IPs that public JSON blocks).
+  try {
+    const token = await getRedditToken();
+    if (token) {
+      const res = await fetch(`https://oauth.reddit.com/user/${encodeURIComponent(username)}/about?raw_json=1`, {
+        headers: { ...headers, Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.status === 404) return { status: "missing", reason: "not found" };
+      if (res.ok) return parseRedditAbout(await res.json());
+      lastReason = `oauth http ${res.status}`;
+    }
+  } catch (err) {
+    lastReason = `oauth ${err.name === "TimeoutError" ? "timeout" : err.message}`;
+  }
+
+  for (const build of REDDIT_ENDPOINTS) {
+    try {
+      const res = await fetch(build(username), { headers, signal: AbortSignal.timeout(5000) });
+      if (res.status === 404) {
+        return { status: "missing", reason: "not found" };
+      }
+      if (!res.ok) {
+        lastReason = `http ${res.status}`;
+        continue;
+      }
+      return parseRedditAbout(await res.json());
+    } catch (err) {
+      lastReason = err.name === "TimeoutError" ? "timeout" : err.message;
+    }
+  }
+  console.warn(`reddit lookup unavailable for ${username}: ${lastReason}`);
+  return { status: "unavailable", reason: lastReason };
 }
 
 function parseRedditProfile(raw) {
@@ -136,16 +311,25 @@ function parseRedditProfile(raw) {
   return { username, url: `https://www.reddit.com/user/${username}/` };
 }
 
-function redditFromTopic(topic) {
-  const tag = ";reddit:";
-  const idx = (topic || "").indexOf(tag);
-  if (idx === -1) return null;
-  const encoded = topic.slice(idx + tag.length).split(";")[0];
-  try {
-    return decodeURIComponent(encoded);
-  } catch {
-    return null;
-  }
+// --- Panel + modal ----------------------------------------------------------
+
+function buildPanelMessage() {
+  const embed = new EmbedBuilder()
+    .setTitle("🎫 Support Tickets")
+    .setDescription(
+      "Need help?\n\n" +
+        "Click **Open Ticket** below to create a private ticket channel with the admin team.\n" +
+        "You'll be asked for your **Reddit profile link** when opening a ticket."
+    )
+    .setColor(0x3498db);
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("ticket_open")
+      .setLabel("Open Ticket")
+      .setEmoji("🎫")
+      .setStyle(ButtonStyle.Primary)
+  );
+  return { embeds: [embed], components: [row] };
 }
 
 async function ensurePanel(guild) {
@@ -161,11 +345,27 @@ async function ensurePanel(guild) {
     (m) => m.author.id === client.user.id && m.components.some((r) => r.components.some((b) => b.customId === "ticket_open"))
   );
   if (existing) {
-    console.log("Ticket panel already present.");
+    await existing.edit(buildPanelMessage()).catch(() => {});
+    console.log("Ticket panel refreshed.");
     return;
   }
   await panel.send(buildPanelMessage());
   console.log("Ticket panel posted.");
+}
+
+function buildTicketModal(prefill = "") {
+  const input = new TextInputBuilder()
+    .setCustomId("reddit_link")
+    .setLabel("Reddit profile link")
+    .setPlaceholder("https://www.reddit.com/user/your-username/")
+    .setStyle(TextInputStyle.Short)
+    .setRequired(true)
+    .setMaxLength(200);
+  if (prefill) input.setValue(prefill);
+  return new ModalBuilder()
+    .setCustomId("ticket_modal")
+    .setTitle("Open Support Ticket")
+    .addComponents(new ActionRowBuilder().addComponents(input));
 }
 
 async function assignMemberRoleToHumans(guild) {
@@ -230,10 +430,6 @@ async function createTicketFromModal(interaction, redditRaw) {
   const member = interaction.member;
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  const category =
-    guild.channels.cache.find((c) => c.type === ChannelType.GuildCategory && c.name === SUPPORT_CATEGORY) ??
-    (interaction.channel?.parentId ? guild.channels.cache.get(interaction.channel.parentId) : null);
-
   const existing = guild.channels.cache.find(
     (c) => c.type === ChannelType.GuildText && c.topic?.startsWith(`ticket-owner:${member.id}`)
   );
@@ -241,52 +437,79 @@ async function createTicketFromModal(interaction, redditRaw) {
     return interaction.editReply({ content: `You already have an open ticket: <#${existing.id}>` });
   }
 
-  const me = guild.members.me;
-  const overwrites = [
-    { id: guild.id, deny: [ViewChannel] },
-    {
-      id: member.id,
-      allow: [ViewChannel, SendMessages, ReadMessageHistory],
-      deny: [AttachFiles, EmbedLinks, AddReactions, CreatePublicThreads, SendVoiceMessages],
-    },
-    {
-      id: me.id,
-      allow: [
-        ViewChannel, SendMessages, ReadMessageHistory, ManageChannels,
-        EmbedLinks, AttachFiles, AddReactions, ManageMessages,
-      ],
-    },
-    ...staffRoles(guild).map((r) => ({
-      id: r.id,
-      allow: [
-        ViewChannel, SendMessages, ReadMessageHistory, AttachFiles,
-        EmbedLinks, AddReactions, ManageMessages, CreatePublicThreads,
-      ],
-    })),
+  const lookup = await lookupReddit(parsed.username);
+  if (lookup.status === "missing") {
+    const retry = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId("ticket_open").setLabel("Try Again").setStyle(ButtonStyle.Secondary)
+    );
+    return interaction.editReply({
+      content: `The Reddit account **u/${parsed.username}** doesn't exist or is suspended. Check the link and try again.`,
+      components: [retry],
+    });
+  }
+
+  const category =
+    guild.channels.cache.find((c) => c.type === ChannelType.GuildCategory && c.name === SUPPORT_CATEGORY) ??
+    (interaction.channel?.parentId ? guild.channels.cache.get(interaction.channel.parentId) : null);
+
+  const ticketNumber = ++highestTicketNumber;
+  const numStr = String(ticketNumber).padStart(4, "0");
+
+  const topicParts = [
+    `ticket-owner:${member.id}`,
+    `ticket-num:${numStr}`,
+    `reddit:${encodeURIComponent(parsed.url)}`,
   ];
+  if (lookup.status === "ok") {
+    topicParts.push(
+      `redditname:${encodeURIComponent(lookup.username)}`,
+      `redditcreated:${lookup.createdUtc}`,
+      `redditkarma:${lookup.totalKarma}`
+    );
+  }
 
   const channel = await guild.channels.create({
-    name: `ticket-${sanitizeName(member.user.username)}`,
+    name: `ticket-${numStr}-${sanitizeName(member.user.username)}`,
     type: ChannelType.GuildText,
     parent: category?.id,
-    topic: `ticket-owner:${member.id};reddit:${encodeURIComponent(parsed.url)}`,
-    permissionOverwrites: overwrites,
-    reason: `Ticket opened by ${member.user.tag}`,
+    topic: topicParts.join(";"),
+    permissionOverwrites: ticketOverwrites(guild, member.id),
+    reason: `Ticket #${numStr} opened by ${member.user.tag}`,
   });
 
+  const displayName = lookup.status === "ok" ? lookup.username : parsed.username;
   const embed = new EmbedBuilder()
-    .setTitle("Support Ticket")
+    .setTitle(`Support Ticket #${numStr}`)
     .setDescription(
       `Hello ${member}, thanks for reaching out.\n\n` +
-        "A staff member will be with you shortly. Please describe your issue in as much detail as possible."
+        "Only you and the admin team can see this channel. Please describe your issue in detail."
     )
     .addFields({
       name: "Reddit Profile",
-      value: `[u/${parsed.username}](${parsed.url})`,
+      value: `[u/${displayName}](${parsed.url})`,
       inline: false,
-    })
-    .setColor(0x3498db)
-    .setTimestamp();
+    });
+  if (lookup.status === "ok") {
+    embed.addFields(
+      {
+        name: "Account Age",
+        value: `${formatAge(lookup.createdUtc)} · joined <t:${lookup.createdUtc}:D>`,
+        inline: true,
+      },
+      {
+        name: "Karma",
+        value: `${lookup.totalKarma.toLocaleString()} total (${lookup.linkKarma.toLocaleString()} post · ${lookup.commentKarma.toLocaleString()} comment)`,
+        inline: true,
+      }
+    );
+  } else {
+    embed.addFields({
+      name: "Reddit Lookup",
+      value: "Could not verify right now — check the profile manually.",
+      inline: false,
+    });
+  }
+  embed.setColor(0x3498db).setTimestamp();
 
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(`ticket_claim:${channel.id}`).setLabel("Claim").setStyle(ButtonStyle.Success),
@@ -294,13 +517,15 @@ async function createTicketFromModal(interaction, redditRaw) {
   );
 
   await channel.send({
-    content: `${member} — staff have been notified.`,
+    content: `${member} — the admin team has been notified.`,
     embeds: [embed],
     components: [row],
   });
 
-  return interaction.editReply({ content: `Ticket opened: <#${channel.id}>` });
+  return interaction.editReply({ content: `Ticket #${numStr} opened: <#${channel.id}>` });
 }
+
+// --- Claim / close ----------------------------------------------------------
 
 async function claimTicket(interaction) {
   const channelId = interaction.customId.split(":")[1];
@@ -309,15 +534,16 @@ async function claimTicket(interaction) {
   if (!channel) {
     return interaction.reply({ content: "Ticket channel no longer exists.", flags: MessageFlags.Ephemeral });
   }
-  if (!isStaff(interaction.member)) {
-    return interaction.reply({ content: "Only support staff can claim tickets.", flags: MessageFlags.Ephemeral });
+  if (!isAdmin(interaction.member)) {
+    return interaction.reply({ content: "Only admins can claim tickets.", flags: MessageFlags.Ephemeral });
   }
-  const topic = channel.topic || "";
-  if (topic.includes(";claimed:")) {
-    const claimedId = topic.split(";claimed:")[1];
+  const claimedId = topicGet(channel.topic, "claimed");
+  if (claimedId) {
     return interaction.reply({ content: `Already claimed by <@${claimedId}>.`, flags: MessageFlags.Ephemeral });
   }
-  await channel.setTopic(`${topic};claimed:${interaction.user.id}`).catch(() => {});
+  let topic = topicSet(channel.topic || "", "claimed", interaction.user.id);
+  topic = topicSet(topic, "claimedat", String(Math.floor(Date.now() / 1000)));
+  await channel.setTopic(topic).catch(() => {});
   await channel.send(`${interaction.user} claimed this ticket.`);
   return interaction.reply({ content: "You claimed this ticket.", flags: MessageFlags.Ephemeral });
 }
@@ -328,10 +554,10 @@ async function closeConfirmPrompt(interaction) {
   if (!channel) {
     return interaction.reply({ content: "Ticket channel no longer exists.", flags: MessageFlags.Ephemeral });
   }
-  const ownerId = (channel.topic || "").replace("ticket-owner:", "").split(";")[0];
-  const allowed = isStaff(interaction.member) || interaction.user.id === ownerId;
+  const ownerId = topicGet(channel.topic, "ticket-owner");
+  const allowed = isAdmin(interaction.member) || interaction.user.id === ownerId;
   if (!allowed) {
-    return interaction.reply({ content: "Only staff or the ticket owner can close this ticket.", flags: MessageFlags.Ephemeral });
+    return interaction.reply({ content: "Only an admin or the ticket owner can close this ticket.", flags: MessageFlags.Ephemeral });
   }
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
@@ -344,7 +570,7 @@ async function closeConfirmPrompt(interaction) {
       .setStyle(ButtonStyle.Secondary)
   );
   return interaction.reply({
-    content: "Close this ticket? A transcript will be saved to the logs and the channel deleted.",
+    content: "Close this ticket? A transcript will be saved to the admin logs and the channel deleted.",
     components: [row],
     flags: MessageFlags.Ephemeral,
   });
@@ -357,31 +583,51 @@ async function closeTicket(interaction) {
   if (!channel) {
     return interaction.update({ content: "Ticket channel no longer exists.", components: [] });
   }
-  const ownerId = (channel.topic || "").replace("ticket-owner:", "").split(";")[0];
-  const allowed = isStaff(interaction.member) || interaction.user.id === ownerId;
+  const ownerId = topicGet(channel.topic, "ticket-owner");
+  const allowed = isAdmin(interaction.member) || interaction.user.id === ownerId;
   if (!allowed) {
     return interaction.reply({ content: "Not allowed.", flags: MessageFlags.Ephemeral });
   }
   await interaction.update({ content: "Closing ticket and saving transcript...", components: [] });
 
   const { text, count } = await buildTranscript(channel);
-  const logChannel = guild.channels.cache.find(
-    (c) => c.type === ChannelType.GuildText && c.name === LOG_CHANNEL
-  );
+  const logChannel = findLogChannel(guild);
   if (logChannel) {
-    const ownerTag = ownerId ? `<@${ownerId}>` : "unknown";
-    const redditUrl = redditFromTopic(channel.topic);
+    const num = topicGet(channel.topic, "ticket-num") || "0000";
+    const claimedId = topicGet(channel.topic, "claimed");
+    const claimedAt = Number(topicGet(channel.topic, "claimedat") || 0) * 1000;
+    const encodedUrl = topicGet(channel.topic, "reddit");
+    let redditUrl = null;
+    try {
+      redditUrl = encodedUrl ? decodeURIComponent(encodedUrl) : null;
+    } catch {}
+    const rName = topicGet(channel.topic, "redditname");
+    const rCreated = topicGet(channel.topic, "redditcreated");
+    const rKarma = topicGet(channel.topic, "redditkarma");
+    let redditAccount = "not verified";
+    try {
+      if (rName && rCreated && rKarma) {
+        redditAccount = `u/${decodeURIComponent(rName)} · joined <t:${rCreated}:D> · ${Number(rKarma).toLocaleString()} karma`;
+      }
+    } catch {}
+
+    const closedAt = Date.now();
     const embed = new EmbedBuilder()
       .setTitle("Ticket Closed")
       .addFields(
-        { name: "Ticket", value: `#${channel.name}`, inline: true },
-        { name: "Owner", value: ownerTag, inline: true },
-        { name: "Closed by", value: `${interaction.user.tag}`, inline: true },
+        { name: "Ticket", value: `#${num}`, inline: true },
+        { name: "Owner", value: ownerId ? `<@${ownerId}>` : "unknown", inline: true },
+        { name: "Opened", value: unixTs(channel.createdTimestamp), inline: true },
+        { name: "Claimed by", value: claimedId ? `<@${claimedId}>` : "Unclaimed", inline: true },
+        { name: "Claimed at", value: claimedAt ? unixTs(claimedAt) : "—", inline: true },
+        { name: "Closed by", value: `<@${interaction.user.id}>`, inline: true },
+        { name: "Closed at", value: unixTs(closedAt), inline: true },
         { name: "Messages", value: String(count), inline: true },
-        { name: "Reddit Profile", value: redditUrl ? redditUrl : "not provided", inline: false }
+        { name: "Reddit Profile", value: redditUrl || "not provided", inline: false },
+        { name: "Reddit Account", value: redditAccount, inline: false }
       )
       .setColor(0xe74c3c)
-      .setTimestamp();
+      .setTimestamp(closedAt);
     const file = new AttachmentBuilder(Buffer.from(text, "utf8"), {
       name: `transcript-${channel.name}-${Date.now()}.txt`,
     });
@@ -390,8 +636,110 @@ async function closeTicket(interaction) {
   await channel.delete(`Ticket closed by ${interaction.user.tag}`).catch((e) => console.warn("delete failed:", e.message));
 }
 
+// --- /stats -----------------------------------------------------------------
+
+async function collectClosedTickets(guild) {
+  const logChannel = findLogChannel(guild);
+  const closed = [];
+  if (!logChannel) return closed;
+  let before;
+  for (let page = 0; page < 10; page++) {
+    const batch = await logChannel.messages
+      .fetch({ limit: 100, ...(before ? { before } : {}) })
+      .catch(() => null);
+    if (!batch || batch.size === 0) break;
+    for (const m of batch.values()) {
+      for (const e of m.embeds || []) {
+        if (e.title !== "Ticket Closed") continue;
+        const field = (name) => e.fields?.find((f) => f.name === name)?.value || "";
+        const at = (name) => {
+          const mm = field(name).match(/<t:(\d+):/);
+          return mm ? Number(mm[1]) * 1000 : null;
+        };
+        const uid = (name) => {
+          const mm = field(name).match(/<@!?(\d+)>/);
+          return mm ? mm[1] : null;
+        };
+        closed.push({
+          openedAt: at("Opened"),
+          claimedById: uid("Claimed by"),
+          claimedAt: at("Claimed at"),
+          closedById: uid("Closed by"),
+          closedAt: at("Closed at") ?? m.createdTimestamp,
+        });
+      }
+    }
+    before = batch.last().id;
+    if (batch.size < 100) break;
+  }
+  return closed;
+}
+
+async function handleStats(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({ content: "Staff only.", flags: MessageFlags.Ephemeral });
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const guild = interaction.guild;
+  const open = guild.channels.cache.filter(
+    (c) => c.type === ChannelType.GuildText && c.topic?.startsWith("ticket-owner:")
+  ).size;
+  const closed = await collectClosedTickets(guild);
+  const now = Date.now();
+  const startOfDay = new Date();
+  startOfDay.setUTCHours(0, 0, 0, 0);
+  const closedToday = closed.filter((t) => t.closedAt >= startOfDay.getTime()).length;
+  const closedWeek = closed.filter((t) => t.closedAt >= now - 7 * 86400000).length;
+  const mean = (arr) => (arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : null);
+  const avgClaim = mean(
+    closed.filter((t) => t.claimedAt && t.openedAt).map((t) => t.claimedAt - t.openedAt).filter((d) => d >= 0)
+  );
+  const avgClose = mean(
+    closed.filter((t) => t.closedAt && t.openedAt).map((t) => t.closedAt - t.openedAt).filter((d) => d >= 0)
+  );
+
+  const staffMap = new Map();
+  for (const t of closed) {
+    if (t.claimedById) {
+      const e = staffMap.get(t.claimedById) || { claimed: 0, closed: 0 };
+      e.claimed++;
+      staffMap.set(t.claimedById, e);
+    }
+    if (t.closedById) {
+      const e = staffMap.get(t.closedById) || { claimed: 0, closed: 0 };
+      e.closed++;
+      staffMap.set(t.closedById, e);
+    }
+  }
+  const leaderboard =
+    [...staffMap.entries()]
+      .sort((a, b) => b[1].claimed + b[1].closed - (a[1].claimed + a[1].closed))
+      .slice(0, 10)
+      .map(([id, s]) => `<@${id}> — claimed ${s.claimed} · closed ${s.closed}`)
+      .join("\n") || "No closed tickets yet";
+
+  const embed = new EmbedBuilder()
+    .setTitle("Ticket Stats")
+    .setColor(0x3498db)
+    .addFields(
+      { name: "Open tickets", value: String(open), inline: true },
+      { name: "Closed today", value: String(closedToday), inline: true },
+      { name: "Closed (7d)", value: String(closedWeek), inline: true },
+      { name: "Avg claim time", value: formatDuration(avgClaim), inline: true },
+      { name: "Avg close time", value: formatDuration(avgClose), inline: true },
+      { name: "Staff", value: leaderboard, inline: false }
+    )
+    .setTimestamp();
+  return interaction.editReply({ embeds: [embed] });
+}
+
+// --- Events -----------------------------------------------------------------
+
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
+    if (interaction.isChatInputCommand() && interaction.commandName === "stats") {
+      return await handleStats(interaction);
+    }
     if (interaction.isModalSubmit() && interaction.customId === "ticket_modal") {
       const redditLink = interaction.fields.getTextInputValue("reddit_link");
       return await createTicketFromModal(interaction, redditLink);
@@ -429,7 +777,16 @@ client.once(Events.ClientReady, async (c) => {
   }
   console.log(`Guild: ${guild.name} (${guild.id})`);
   await assignMemberRoleToHumans(guild).catch(() => {});
+  await scanHighestTicketNumber(guild).catch((e) => console.warn("scan failed:", e.message));
+  await syncTicketPrivacy(guild).catch((e) => console.warn("privacy sync failed:", e.message));
+  await guild.commands
+    .set([{ name: "stats", description: "Show ticket statistics" }])
+    .then(() => console.log("Slash command /stats registered."))
+    .catch((e) => console.warn("command register failed:", e.message));
   await ensurePanel(guild).catch((e) => console.warn("panel error:", e.message));
+  lookupReddit("reddit")
+    .then((r) => console.log(`Reddit lookup self-test: ${r.status}${r.username ? " " + r.username : r.reason ? " (" + r.reason + ")" : ""}`))
+    .catch((e) => console.warn("Reddit self-test error:", e.message));
 });
 
 client.on(Events.Error, (err) => console.error("client error:", err));

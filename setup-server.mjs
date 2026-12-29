@@ -125,7 +125,7 @@ const STRUCTURE = [
     category: "🎫 Support",
     channels: [
       { name: "create-ticket", ticketPanel: true },
-      { name: "ticket-logs", staffOnly: true },
+      { name: "ticket-logs", adminOnly: true },
     ],
   },
   {
@@ -155,6 +155,14 @@ function guildOverwrites(roleByName, everyoneId) {
   const ow = (id, allow, deny) => ({ id, type: 0, allow: mask(allow), deny: mask(deny) });
 
   const make = (spec) => {
+    if (spec.adminOnly) {
+      const admin = roleByName["Admin"];
+      const ows = [ow(everyoneId, 0n, B.view)];
+      if (admin) {
+        ows.push(ow(admin.id, bits(B.view, B.send, B.read, B.attach, B.embed, B.addReact, B.manageMsg), 0n));
+      }
+      return ows;
+    }
     if (spec.staffOnly) {
       return [
         ow(everyoneId, 0n, B.view),
