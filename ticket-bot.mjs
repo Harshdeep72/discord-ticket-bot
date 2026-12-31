@@ -266,6 +266,9 @@ function topicSet(topic, key, value) {
 }
 
 const ticketMetaCache = new Map();
+const walletCache = new Map();
+const CURRENCY_NAME = "coins";
+const WALLET_HISTORY_LIMIT = 25;
 
 function isTicketChannel(channel) {
   return channel?.type === ChannelType.GuildText && /^ticket-\d+-/.test(channel.name || "");
@@ -412,6 +415,169 @@ async function loadTicketMeta(guild) {
     }
   }
   console.log(`Ticket metadata loaded: ${ticketMetaCache.size} open ticket(s).`);
+}
+
+function walletMessageId(guild, userId) {
+  const wallet = walletCache.get(userId);
+  return wallet?.messageId ?? null;
+}
+
+async function saveWallet(guild, userId, patch = {}) {
+  const prev = walletCache.get(userId) ?? { wallet: userId, balance: 0, history: [] };
+  const next = {
+    wallet: userId,
+    balance: Math.max(0, Math.trunc(Number(patch.balance ?? prev.balance ?? 0))),
+    updatedAt: Date.now(),
+    history: patch.history ?? prev.history ?? [],
+  };
+  if (next.history.length > WALLET_HISTORY_LIMIT) next.history = next.history.slice(-WALLET_HISTORY_LIMIT);
+  const prevMessageId = prev.messageId;
+  if (prevMessageId) next.messageId = prevMessageId;
+  walletCache.set(userId, next);
+  const dataChannel = findTicketDataChannel(guild);
+  if (!dataChannel) {
+    console.warn(`#${TICKET_DATA_CHANNEL} not found; wallet kept in memory only.`);
+    return next;
+  }
+  const payload = { content: JSON.stringify(next) };
+  try {
+    if (next.messageId) {
+      const edited = await dataChannel.messages.edit(next.messageId, payload);
+      next.messageId = edited.id;
+    } else {
+      const sent = await dataChannel.send(payload);
+      next.messageId = sent.id;
+    }
+  } catch {
+    const sent = await dataChannel.send(payload).catch((e) => {
+      console.warn("wallet save failed:", e.message);
+      return null;
+    });
+    if (sent) next.messageId = sent.id;
+  }
+  return next;
+}
+
+async function loadWallets(guild) {
+  walletCache.clear();
+  const dataChannel = findTicketDataChannel(guild);
+  if (!dataChannel) return;
+  let before;
+  for (let page = 0; page < 10; page++) {
+    const batch = await dataChannel.messages
+      .fetch({ limit: 100, ...(before ? { before } : {}) })
+      .catch(() => null);
+    if (!batch || batch.size === 0) break;
+    for (const message of batch.values()) {
+      try {
+        const data = JSON.parse(message.content);
+        if (data?.wallet && !walletCache.has(data.wallet)) {
+          walletCache.set(data.wallet, { ...data, messageId: message.id });
+        }
+      } catch {}
+    }
+    before = batch.last().id;
+    if (batch.size < 100) break;
+  }
+  console.log(`Wallets loaded: ${walletCache.size}`);
+}
+
+function getWallet(guild, userId) {
+  const cached = walletCache.get(userId);
+  if (cached) return cached;
+  const fresh = { wallet: userId, balance: 0, history: [], updatedAt: null };
+  walletCache.set(userId, fresh);
+  return fresh;
+}
+
+function walletLine(amount) {
+  return `${amount.toLocaleString("en-US")} ${CURRENCY_NAME}`;
+}
+
+async function handleWallet(interaction) {
+  const target = interaction.options.getUser("user") ?? interaction.user;
+  const wallet = getWallet(interaction.guild, target.id);
+  const embed = new EmbedBuilder()
+    .setTitle(`${target.username}'s Wallet`)
+    .setColor(0xf1c40f)
+    .addFields(
+      { name: "Balance", value: walletLine(wallet.balance), inline: true },
+      { name: "User", value: `${target} (${target.id})`, inline: true }
+    )
+    .setTimestamp();
+  if (wallet.history?.length) {
+    const recent = wallet.history
+      .slice(-5)
+      .reverse()
+      .map((entry) => {
+        const sign = entry.delta >= 0 ? "+" : "";
+        return `${sign}${Number(entry.delta).toLocaleString("en-US")} — ${entry.reason || "no reason"} (<t:${Math.floor(entry.at / 1000)}:R>)`;
+      })
+      .join("\n");
+    embed.addFields({ name: "Recent activity", value: cut(recent, 1024), inline: false });
+  }
+  return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+}
+
+async function handleCoinAdjust(interaction, sign) {
+  if (!isAdmin(interaction.member)) {
+    return interaction.reply({ content: "Admin only.", flags: MessageFlags.Ephemeral });
+  }
+  const target = interaction.options.getUser("user");
+  const amount = interaction.options.getInteger("amount");
+  if (!target || !amount || amount <= 0) {
+    return interaction.reply({ content: "Amount must be a positive whole number.", flags: MessageFlags.Ephemeral });
+  }
+  if (target.bot) {
+    return interaction.reply({ content: "Bots can't hold wallets.", flags: MessageFlags.Ephemeral });
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const guild = interaction.guild;
+  const wallet = getWallet(guild, target.id);
+  const delta = sign * amount;
+  if (wallet.balance + delta < 0) {
+    return interaction.editReply({
+      content: `${target} only has ${walletLine(wallet.balance)} — can't remove ${walletLine(amount)}.`,
+    });
+  }
+  const reason = interaction.options.getString("reason") || (sign > 0 ? "Admin added coins" : "Admin removed coins");
+  const history = [...(wallet.history ?? []), { delta, reason, by: interaction.user.id, at: Date.now() }];
+  const updated = await saveWallet(guild, target.id, { balance: wallet.balance + delta, history });
+  const verb = sign > 0 ? "Added" : "Removed";
+  const embed = new EmbedBuilder()
+    .setTitle(`${verb} ${walletLine(amount)}`)
+    .setColor(sign > 0 ? 0x2ecc71 : 0xe74c3c)
+    .addFields(
+      { name: "Member", value: `${target} (${target.id})`, inline: true },
+      { name: "New balance", value: walletLine(updated.balance), inline: true },
+      { name: "Reason", value: cut(reason, 512), inline: false },
+      { name: "By", value: `${interaction.user} (${interaction.user.id})`, inline: true }
+    )
+    .setTimestamp();
+  await sendModLog(guild, embed);
+  return interaction.editReply({
+    content: `${verb} ${walletLine(amount)} ${sign > 0 ? "to" : "from"} ${target}. New balance: **${walletLine(updated.balance)}**.`,
+  });
+}
+
+async function handleTopCoins(interaction) {
+  const wallets = [...walletCache.values()]
+    .filter((w) => w.balance > 0)
+    .sort((a, b) => b.balance - a.balance)
+    .slice(0, 10);
+  if (!wallets.length) {
+    return interaction.reply({ content: "No wallets have coins yet.", flags: MessageFlags.Ephemeral });
+  }
+  const lines = wallets.map((w, index) => {
+    const medal = index === 0 ? "🥇" : index === 1 ? "🥈" : index === 2 ? "🥉" : `#${index + 1}`;
+    return `${medal} <@${w.wallet}> — **${walletLine(w.balance)}**`;
+  });
+  const embed = new EmbedBuilder()
+    .setTitle(`${CURRENCY_NAME[0].toUpperCase()}${CURRENCY_NAME.slice(1)} Leaderboard`)
+    .setColor(0xf1c40f)
+    .setDescription(lines.join("\n"))
+    .setTimestamp();
+  return interaction.reply({ embeds: [embed] });
 }
 
 function findOpenTicketForUser(guild, userId) {
@@ -1565,6 +1731,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isChatInputCommand() && interaction.commandName === "nudge") {
       return await handleNudge(interaction);
     }
+    if (interaction.isChatInputCommand() && interaction.commandName === "wallet") {
+      return await handleWallet(interaction);
+    }
+    if (interaction.isChatInputCommand() && interaction.commandName === "addcoins") {
+      return await handleCoinAdjust(interaction, 1);
+    }
+    if (interaction.isChatInputCommand() && interaction.commandName === "removecoins") {
+      return await handleCoinAdjust(interaction, -1);
+    }
+    if (interaction.isChatInputCommand() && interaction.commandName === "topcoins") {
+      return await handleTopCoins(interaction);
+    }
     if (interaction.isModalSubmit() && interaction.customId === "ticket_modal") {
       const redditLink = interaction.fields.getTextInputValue("reddit_link");
       return await createTicketFromModal(interaction, redditLink);
@@ -1752,6 +1930,7 @@ client.once(Events.ClientReady, async (c) => {
   }
   console.log(`Guild: ${guild.name} (${guild.id})`);
   await loadTicketMeta(guild).catch((e) => console.warn("ticket metadata load failed:", e.message));
+  await loadWallets(guild).catch((e) => console.warn("wallet load failed:", e.message));
   await scanHighestTicketNumber(guild).catch((e) => console.warn("scan failed:", e.message));
   await syncTicketPrivacy(guild).catch((e) => console.warn("privacy sync failed:", e.message));
   await autoClaimOpenTickets(guild).catch((e) => console.warn("auto-claim failed:", e.message));
@@ -1781,6 +1960,76 @@ client.once(Events.ClientReady, async (c) => {
       {
         name: "nudge",
         description: "DM unverified members a reminder to click Agree to Rules (Admin only)",
+      },
+      {
+        name: "wallet",
+        description: "Check a member's coin wallet",
+        options: [
+          {
+            type: ApplicationCommandOptionType.User,
+            name: "user",
+            description: "Member whose wallet to view (defaults to you)",
+            required: false,
+          },
+        ],
+      },
+      {
+        name: "addcoins",
+        description: "Add coins to a member's wallet (Admin only)",
+        options: [
+          {
+            type: ApplicationCommandOptionType.User,
+            name: "user",
+            description: "Member to credit",
+            required: true,
+          },
+          {
+            type: ApplicationCommandOptionType.Integer,
+            name: "amount",
+            description: "How many coins to add",
+            required: true,
+            min_value: 1,
+            max_value: 1000000000,
+          },
+          {
+            type: ApplicationCommandOptionType.String,
+            name: "reason",
+            description: "Why these coins were added",
+            required: false,
+            max_length: 200,
+          },
+        ],
+      },
+      {
+        name: "removecoins",
+        description: "Remove coins from a member's wallet (Admin only)",
+        options: [
+          {
+            type: ApplicationCommandOptionType.User,
+            name: "user",
+            description: "Member to debit",
+            required: true,
+          },
+          {
+            type: ApplicationCommandOptionType.Integer,
+            name: "amount",
+            description: "How many coins to remove",
+            required: true,
+            min_value: 1,
+            max_value: 1000000000,
+          },
+          {
+            type: ApplicationCommandOptionType.String,
+            name: "reason",
+            description: "Why these coins were removed",
+            required: false,
+            max_length: 200,
+          },
+        ],
+      },
+      {
+        name: "topcoins",
+        description: "Show the coin leaderboard",
       },
       {
         name: "purge",
