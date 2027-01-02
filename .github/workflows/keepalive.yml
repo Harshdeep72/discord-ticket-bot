@@ -1,0 +1,15 @@
+name: Keep Render bot awake
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping health endpoint
+        run: |
+          curl -fsS --max-time 60 --retry 2 --retry-delay 5 https://discord-ticket-bot-qa7n.onrender.com/ || exit 1

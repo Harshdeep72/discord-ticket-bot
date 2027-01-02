@@ -268,6 +268,7 @@ function topicSet(topic, key, value) {
 const ticketMetaCache = new Map();
 const walletCache = new Map();
 const CURRENCY_NAME = "coins";
+const COINS_PER_DOLLAR = 100;
 const WALLET_HISTORY_LIMIT = 25;
 
 function isTicketChannel(channel) {
@@ -490,8 +491,15 @@ function getWallet(guild, userId) {
   return fresh;
 }
 
+function usdLine(coins) {
+  return `$${(Number(coins || 0) / COINS_PER_DOLLAR).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 function walletLine(amount) {
-  return `${amount.toLocaleString("en-US")} ${CURRENCY_NAME}`;
+  return `${Number(amount || 0).toLocaleString("en-US")} ${CURRENCY_NAME} (${usdLine(amount)})`;
 }
 
 async function handleWallet(interaction) {
@@ -502,7 +510,8 @@ async function handleWallet(interaction) {
     .setColor(0xf1c40f)
     .addFields(
       { name: "Balance", value: walletLine(wallet.balance), inline: true },
-      { name: "User", value: `${target} (${target.id})`, inline: true }
+      { name: "User", value: `${target} (${target.id})`, inline: true },
+      { name: "Rate", value: `${COINS_PER_DOLLAR} ${CURRENCY_NAME} = $1.00`, inline: true }
     )
     .setTimestamp();
   if (wallet.history?.length) {
@@ -549,6 +558,7 @@ async function handleCoinAdjust(interaction, sign) {
     .setColor(sign > 0 ? 0x2ecc71 : 0xe74c3c)
     .addFields(
       { name: "Member", value: `${target} (${target.id})`, inline: true },
+      { name: "Amount", value: `${sign > 0 ? "+" : "-"}${walletLine(amount)}`, inline: true },
       { name: "New balance", value: walletLine(updated.balance), inline: true },
       { name: "Reason", value: cut(reason, 512), inline: false },
       { name: "By", value: `${interaction.user} (${interaction.user.id})`, inline: true }
@@ -576,6 +586,7 @@ async function handleTopCoins(interaction) {
     .setTitle(`${CURRENCY_NAME[0].toUpperCase()}${CURRENCY_NAME.slice(1)} Leaderboard`)
     .setColor(0xf1c40f)
     .setDescription(lines.join("\n"))
+    .setFooter({ text: `${COINS_PER_DOLLAR} ${CURRENCY_NAME} = $1.00` })
     .setTimestamp();
   return interaction.reply({ embeds: [embed] });
 }
@@ -2083,7 +2094,7 @@ if (process.env.PORT) {
   const port = Number(process.env.PORT);
   createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("ok member-count-v1");
+    res.end("ok wallet-v1");
   }).listen(port, "0.0.0.0", () => console.log(`Health server listening on :${port}`));
 }
 
