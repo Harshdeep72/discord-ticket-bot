@@ -503,7 +503,14 @@ function walletLine(amount) {
 }
 
 async function handleWallet(interaction) {
-  const target = interaction.options.getUser("user") ?? interaction.user;
+  const requested = interaction.options.getUser("user");
+  const target = requested ?? interaction.user;
+  if (requested && requested.id !== interaction.user.id && !isAdmin(interaction.member)) {
+    return interaction.reply({
+      content: "Admin only — you can only check your own wallet with /wallet.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
   const wallet = getWallet(interaction.guild, target.id);
   const embed = new EmbedBuilder()
     .setTitle(`${target.username}'s Wallet`)
