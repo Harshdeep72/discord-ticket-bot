@@ -269,7 +269,7 @@ const ticketMetaCache = new Map();
 const walletCache = new Map();
 const CURRENCY_NAME = "coins";
 const COINS_PER_DOLLAR = 100;
-const WALLET_HISTORY_LIMIT = 25;
+const WALLET_HISTORY_LIMIT = 10;
 
 function isTicketChannel(channel) {
   return channel?.type === ChannelType.GuildText && /^ticket-\d+-/.test(channel.name || "");
@@ -323,6 +323,79 @@ function metaFromTopic(topic) {
   };
 }
 
+function ticketMetaEmbed(guild, meta) {
+  const channelId = meta.channel;
+  const url = channelId ? `https://discord.com/channels/${guild.id}/${channelId}` : null;
+  const num = meta.num || "????";
+  const claimed = Boolean(meta.claimed);
+  const created = meta.redditcreated ? Number(meta.redditcreated) : null;
+  const claimedAt = meta.claimedat ? Number(meta.claimedat) : null;
+  const embed = new EmbedBuilder()
+    .setTitle(`Ticket #${num}`)
+    .setColor(claimed ? 0x2ecc71 : 0xf39c12)
+    .setDescription(url ? `[Open ticket channel](${url})` : "Ticket channel unavailable")
+    .setFooter({ text: `Channel ID: ${channelId || "unknown"}` });
+  const fields = [
+    { name: "Ticket", value: url ? `[#${num}](${url})` : `#${num}`, inline: true },
+    { name: "Owner", value: meta.owner ? `<@${meta.owner}>` : "Unknown", inline: true },
+    { name: "Status", value: claimed ? "Claimed" : "Unclaimed", inline: true },
+  ];
+  if (meta.reddit) {
+    fields.push({ name: "Reddit", value: `[u/${meta.redditname || "profile"}](${meta.reddit})`, inline: false });
+  }
+  if (meta.redditname) {
+    fields.push({ name: "Reddit account", value: `u/${meta.redditname}`, inline: true });
+  }
+  if (created) {
+    fields.push({ name: "Reddit created", value: `<t:${created}:D> (${created})`, inline: true });
+  }
+  if (meta.redditkarma != null && meta.redditkarma !== "") {
+    fields.push({ name: "Reddit karma", value: String(meta.redditkarma), inline: true });
+  }
+  if (claimed) {
+    fields.push({ name: "Claimed by", value: `<@${meta.claimed}>`, inline: true });
+    if (claimedAt) fields.push({ name: "Claimed at", value: `<t:${claimedAt}:R> (${claimedAt})`, inline: true });
+  } else {
+    fields.push({ name: "Claimed by", value: "Unclaimed", inline: true });
+  }
+  embed.addFields(fields);
+  return embed;
+}
+
+function parseTicketMetaMessage(message) {
+  if (message.content) {
+    try {
+      const meta = JSON.parse(message.content);
+      if (meta?.channel && meta?.owner) return { ...meta, metaMessageId: message.id, _legacy: true };
+    } catch {}
+  }
+  const embed = message.embeds?.[0];
+  if (!embed) return null;
+  const fields = Object.fromEntries((embed.fields || []).map((f) => [f.name, f.value]));
+  if (!fields.Ticket || !fields.Owner) return null;
+  const channelMatch = fields.Ticket.match(/\/channels\/\d+\/(\d+)/);
+  const ownerMatch = fields.Owner.match(/<@(\d+)>/);
+  if (!channelMatch || !ownerMatch) return null;
+  const numMatch = fields.Ticket.match(/#(\d+)/);
+  const redditMatch = fields.Reddit?.match(/\]\((https?:\/\/[^)]+)\)/);
+  const redditNameMatch = fields["Reddit account"]?.match(/u\/(\S+)/);
+  const createdMatch = fields["Reddit created"]?.match(/\((\d+)\)/);
+  const claimedMatch = fields["Claimed by"]?.match(/<@(\d+)>/);
+  const claimedAtMatch = fields["Claimed at"]?.match(/\((\d+)\)/);
+  return {
+    channel: channelMatch[1],
+    owner: ownerMatch[1],
+    num: numMatch?.[1] || null,
+    reddit: redditMatch?.[1] || null,
+    redditname: redditNameMatch?.[1] || null,
+    redditcreated: createdMatch?.[1] || null,
+    redditkarma: fields["Reddit karma"] || null,
+    claimed: claimedMatch?.[1] || null,
+    claimedat: claimedAtMatch?.[1] || null,
+    metaMessageId: message.id,
+  };
+}
+
 async function saveTicketMeta(guild, channelId, meta) {
   meta.channel = channelId;
   const prev = ticketMetaCache.get(channelId);
@@ -333,7 +406,7 @@ async function saveTicketMeta(guild, channelId, meta) {
     console.warn(`#${TICKET_DATA_CHANNEL} not found; ticket metadata kept in memory only.`);
     return;
   }
-  const payload = { content: JSON.stringify(meta) };
+  const payload = { content: "", embeds: [ticketMetaEmbed(guild, meta)] };
   try {
     if (meta.metaMessageId) {
       const edited = await dataChannel.messages.edit(meta.metaMessageId, payload);
@@ -389,13 +462,16 @@ async function loadTicketMeta(guild) {
         .catch(() => null);
       if (!batch || batch.size === 0) break;
       for (const message of batch.values()) {
-        try {
-          const meta = JSON.parse(message.content);
-          if (meta?.channel && meta?.owner && !ticketMetaCache.has(meta.channel)) {
-            meta.metaMessageId = message.id;
-            ticketMetaCache.set(meta.channel, meta);
+        const meta = parseTicketMetaMessage(message);
+        if (meta?.channel && meta?.owner && !ticketMetaCache.has(meta.channel)) {
+          if (meta._legacy) {
+            delete meta._legacy;
+            await dataChannel.messages
+              .edit(message.id, { content: "", embeds: [ticketMetaEmbed(guild, meta)] })
+              .catch((e) => console.warn("ticket metadata beautify failed:", e.message));
           }
-        } catch {}
+          ticketMetaCache.set(meta.channel, meta);
+        }
       }
       before = batch.last().id;
       if (batch.size < 100) break;
@@ -423,6 +499,70 @@ function walletMessageId(guild, userId) {
   return wallet?.messageId ?? null;
 }
 
+function walletHistoryLine(entry) {
+  const sign = entry.delta >= 0 ? "+" : "";
+  const reason = String(entry.reason || "no reason").replace(/\r?\n/g, " ");
+  const atSeconds = Math.floor(Number(entry.at || Date.now()) / 1000);
+  return `${sign}${Math.trunc(Number(entry.delta))} — ${reason} — <@${entry.by || "0"}> — <t:${atSeconds}:R>`;
+}
+
+function walletEmbed(wallet) {
+  const embed = new EmbedBuilder()
+    .setTitle("Coin Wallet")
+    .setColor(0xf1c40f)
+    .setDescription(`<@${wallet.wallet}>`)
+    .addFields(
+      { name: "User", value: `<@${wallet.wallet}>`, inline: true },
+      { name: "Balance", value: walletLine(wallet.balance), inline: true },
+      { name: "Rate", value: `${COINS_PER_DOLLAR} ${CURRENCY_NAME} = $1.00`, inline: true }
+    );
+  if (wallet.updatedAt) {
+    embed.addFields({
+      name: "Updated",
+      value: `<t:${Math.floor(wallet.updatedAt / 1000)}:F>`,
+      inline: false,
+    });
+  }
+  const history = wallet.history?.length
+    ? wallet.history.slice(-WALLET_HISTORY_LIMIT).map(walletHistoryLine).join("\n")
+    : "No transactions yet.";
+  embed.addFields({ name: "History", value: cut(history, 1024), inline: false });
+  return embed;
+}
+
+function parseWalletMessage(message) {
+  if (message.content) {
+    try {
+      const data = JSON.parse(message.content);
+      if (data?.wallet) return { ...data, messageId: message.id, _legacy: true };
+    } catch {}
+  }
+  const embed = message.embeds?.[0];
+  if (!embed || embed.title !== "Coin Wallet") return null;
+  const fields = Object.fromEntries((embed.fields || []).map((f) => [f.name, f.value]));
+  const userMatch = fields.User?.match(/<@(\d+)>/);
+  if (!userMatch) return null;
+  const balanceMatch = fields.Balance?.replace(/,/g, "").match(/(\d+)/);
+  const history = [];
+  for (const line of String(fields.History || "").split("\n")) {
+    const m = line.match(/^([+-]?\d+) — (.*) — <@(\d+)> — <t:(\d+):R>$/);
+    if (!m) continue;
+    history.push({
+      delta: Number(m[1]),
+      reason: m[2],
+      by: m[3],
+      at: Number(m[4]) * 1000,
+    });
+  }
+  return {
+    wallet: userMatch[1],
+    balance: Number(balanceMatch?.[1] || 0),
+    history,
+    updatedAt: Date.now(),
+    messageId: message.id,
+  };
+}
+
 async function saveWallet(guild, userId, patch = {}) {
   const prev = walletCache.get(userId) ?? { wallet: userId, balance: 0, history: [] };
   const next = {
@@ -440,7 +580,7 @@ async function saveWallet(guild, userId, patch = {}) {
     console.warn(`#${TICKET_DATA_CHANNEL} not found; wallet kept in memory only.`);
     return next;
   }
-  const payload = { content: JSON.stringify(next) };
+  const payload = { content: "", embeds: [walletEmbed(next)] };
   try {
     if (next.messageId) {
       const edited = await dataChannel.messages.edit(next.messageId, payload);
@@ -470,12 +610,16 @@ async function loadWallets(guild) {
       .catch(() => null);
     if (!batch || batch.size === 0) break;
     for (const message of batch.values()) {
-      try {
-        const data = JSON.parse(message.content);
-        if (data?.wallet && !walletCache.has(data.wallet)) {
-          walletCache.set(data.wallet, { ...data, messageId: message.id });
+      const data = parseWalletMessage(message);
+      if (data?.wallet && !walletCache.has(data.wallet)) {
+        if (data._legacy) {
+          delete data._legacy;
+          await dataChannel.messages
+            .edit(message.id, { content: "", embeds: [walletEmbed(data)] })
+            .catch((e) => console.warn("wallet beautify failed:", e.message));
         }
-      } catch {}
+        walletCache.set(data.wallet, data);
+      }
     }
     before = batch.last().id;
     if (batch.size < 100) break;
